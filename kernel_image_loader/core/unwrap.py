@@ -1,0 +1,309 @@
+"""Recognizing kernel image containers and unwrapping the kernel payload.
+
+Header facts come from the public boot protocol documents: the x86 setup
+header (``Documentation/arch/x86/boot.rst``), the ARM zImage header
+(``Documentation/arch/arm/booting.rst``), the arm64 and RISC-V ``Image``
+headers (``Documentation/arch/arm64/booting.rst``,
+``Documentation/arch/riscv/boot-image-header.rst``) and the EFI zboot header
+(``MZ``, ``zimg``, payload offset and size, compression type).
+
+:func:`candidates` yields the input itself, then each payload it can unwrap:
+the header-declared payload first, then compressed streams found by their
+magic bytes, in file order.  Unwrapping is iterative (an explicit stack, at
+most :data:`MAX_DEPTH` levels) and bounded (:data:`MAX_DECODES` full
+decodes, :data:`MAX_HITS` plausible streams and :data:`MAX_RAW_HITS` magic
+hits per codec, a 64 KiB trial decode before each full one, and
+:data:`MAX_TOTAL_OUTPUT` decoded bytes in all).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Iterator, List, Mapping, Optional, Tuple
+
+from .decompress import MAGICS, MAX_OUTPUT, Decoder, decode_stream, size_trailer, sniff
+from .elf import ELF_MAGIC, arch_hint, parse_elf
+from .errors import LimitError, ParseError, UnsupportedError
+from .model import ArchHint, ElfInfo, KernelPayload, Layer
+from .reader import ByteReader, Ticker, find_iter, poll
+
+__all__ = ["MAX_DECODES", "MAX_DEPTH", "MAX_HITS", "MAX_RAW_HITS", "MAX_TOTAL_OUTPUT", "PE_MACHINES", "TRIAL_OUTPUT",
+           "ImageInfo", "candidates", "identify", "merge_hints"]
+
+MAX_DEPTH = 3
+MAX_DECODES = 4
+#: Streams per codec whose header is plausible (:func:`~.decompress.sniff`) that are tried.
+MAX_HITS = 256
+#: Magic-byte hits per codec that are looked at (ordinary data holds many ``5d 00 00``).
+MAX_RAW_HITS = 1 << 16
+TRIAL_OUTPUT = 64 << 10
+#: Bytes all decoded streams of one input may add up to (parents stay in memory while children are searched).
+MAX_TOTAL_OUTPUT = 512 << 20
+#: The ARM zImage endianness flag at 0x30, as the kernel stores it in its own byte order.
+ZIMAGE_ENDIAN_FLAG = 0x04030201
+
+#: PE machine values (EFI zboot and other PE images) and the architecture they name.
+PE_MACHINES = (
+    (0x014C, ("x86", 32)), (0x8664, ("x86_64", 64)), (0x01C0, ("arm", 32)), (0x01C2, ("arm", 32)),
+    (0x01C4, ("arm", 32)), (0xAA64, ("aarch64", 64)), (0x5032, ("riscv", 32)), (0x5064, ("riscv", 64)),
+    (0x6232, ("loongarch", 32)), (0x6264, ("loongarch", 64)),
+)
+
+#: How much a hint is trusted, by where it came from.
+_RANKS = (("ELF payload", 5), ("wrapper ELF", 4), ("bzImage header", 3), ("ARM zImage header", 3),
+          ("arm64 Image header", 3), ("RISC-V Image header", 3), ("EFI zboot PE header", 2), ("PE header", 1))
+
+Progress = Optional[Callable[[str], None]]
+ShouldCancel = Optional[Callable[[], bool]]
+
+
+@dataclass(frozen=True, slots=True)
+class ImageInfo:
+    """What the first bytes of a buffer say: its ``kind``, an architecture hint and a declared payload."""
+
+    kind: str  # bzimage, arm-zimage, arm64-image, riscv-image, efi-zboot, pe, elf, raw
+    arch: ArchHint
+    payload_offset: Optional[int] = None
+    payload_size: Optional[int] = None
+    codec: Optional[str] = None
+    notes: Tuple[str, ...] = ()
+
+
+def _pe_machine(reader: ByteReader) -> Optional[Tuple[str, int]]:
+    if not reader.contains(0x3C, 4):
+        return None
+    header = reader.u32(0x3C)
+    if not reader.contains(header, 6) or reader.bytes_at(header, 4) != b"PE\x00\x00":
+        return None
+    machine = reader.u16(header + 4)
+    return next((arch for value, arch in PE_MACHINES if value == machine), None)
+
+
+def identify(data: bytes) -> ImageInfo:
+    """Recognize the container format at the start of ``data`` (never raises for short or odd input)."""
+    reader = ByteReader(data)
+    size = reader.size
+    if size >= 0x250 and reader.u16(0x1FE) == 0xAA55 and reader.bytes_at(0x202, 4) == b"HdrS":
+        version = reader.u16(0x206)
+        setup = reader.u8(0x1F1) or 4
+        protected = (setup + 1) * 512
+        notes = [f"x86 boot protocol {version >> 8}.{version & 0xFF:02d}, {setup} setup sectors"]
+        bits64 = version >= 0x20C and bool(reader.u16(0x236) & 1)
+        arch = ArchHint("x86_64" if bits64 else "x86", 64 if bits64 else None, False, "bzImage header")
+        if version >= 0x208:
+            offset = protected + reader.u32(0x248)
+            length = reader.u32(0x24C)
+            codec = sniff(data, offset) if offset < size else None
+            return ImageInfo("bzimage", arch, offset, length, codec, tuple(notes))
+        notes.append("boot protocol before 2.08: the payload is found by its magic bytes")
+        return ImageInfo("bzimage", arch, None, None, None, tuple(notes))
+    if size >= 0x34 and 0x016F2818 in (reader.u32(0x24), ByteReader(data, True).u32(0x24)):
+        # BE8 kernels store the magic little-endian (ZIMAGE_MAGIC swaps it) and the endianness flag in their
+        # own byte order; a BE32 kernel stores both big-endian.  The flag decides when it is present.
+        flag = reader.u32(0x30)
+        if flag == ZIMAGE_ENDIAN_FLAG:
+            big = False
+        elif ByteReader(data, True).u32(0x30) == ZIMAGE_ENDIAN_FLAG:
+            big = True
+        else:
+            big = reader.u32(0x24) != 0x016F2818
+        return ImageInfo("arm-zimage", ArchHint("arm", 32, big, "ARM zImage header"),
+                         notes=("the compressed kernel is found by its magic bytes",))
+    if size >= 0x40 and reader.bytes_at(0x38, 4) == b"ARM\x64":
+        flags = reader.u64(0x18)
+        text_offset = reader.u64(0x08)
+        return ImageInfo("arm64-image", ArchHint("aarch64", 64, bool(flags & 1), "arm64 Image header"),
+                         notes=(f"text_offset {text_offset:#x}, image_size {reader.u64(0x10):#x}",))
+    if size >= 0x40 and (reader.bytes_at(0x38, 4) == b"RSC\x05" or reader.bytes_at(0x30, 5) == b"RISCV"):
+        return ImageInfo("riscv-image", ArchHint("riscv", None, False, "RISC-V Image header"))
+    if size >= 0x40 and reader.bytes_at(0, 2) == b"MZ" and reader.bytes_at(4, 4) == b"zimg":
+        offset, length = reader.u32(8), reader.u32(12)
+        name = bytes(reader.view[0x18:0x38]).split(b"\x00", 1)[0]
+        comp = name.decode("ascii", "replace") if name and all(0x21 <= b < 0x7F for b in name) else "?"
+        machine = _pe_machine(reader)
+        arch = ArchHint(machine[0], machine[1], False, "EFI zboot PE header") if machine else ArchHint()
+        codec = sniff(data, offset) if offset < size else None
+        return ImageInfo("efi-zboot", arch, offset, length, codec, (f"EFI zboot, {comp} payload",))
+    if size >= 4 and reader.bytes_at(0, 4) == ELF_MAGIC:
+        return ImageInfo("elf", ArchHint())
+    if size >= 0x40 and reader.bytes_at(0, 2) == b"MZ":
+        machine = _pe_machine(reader)
+        if machine is not None:
+            return ImageInfo("pe", ArchHint(machine[0], machine[1], False, "PE header"))
+    return ImageInfo("raw", ArchHint())
+
+
+def _rank(hint: ArchHint) -> int:
+    return dict(_RANKS).get(hint.source, 0) if hint.machine or hint.bits or hint.big_endian is not None else -1
+
+
+def merge_hints(*hints: ArchHint) -> ArchHint:
+    """The most trusted hint, its unknown fields filled from the others (in trust order)."""
+    ordered = sorted((h for h in hints if _rank(h) >= 0), key=_rank, reverse=True)
+    if not ordered:
+        return ArchHint()
+    best = ordered[0]
+    machine, bits, big = best.machine, best.bits, best.big_endian
+    for other in ordered[1:]:
+        if machine is None:
+            machine = other.machine
+        if bits is None and (other.machine in (None, machine)):
+            bits = other.bits
+        if big is None and (other.machine in (None, machine)):
+            big = other.big_endian
+    return ArchHint(machine, bits, big, best.source)
+
+
+@dataclass(frozen=True, slots=True)
+class _Node:
+    data: bytes
+    layers: Tuple[Layer, ...]
+    depth: int
+    inherited: ArchHint
+
+
+class _Budget:
+    __slots__ = ("decodes", "output")
+
+    def __init__(self) -> None:
+        self.decodes = 0
+        self.output = 0
+
+
+def _streams(node: _Node, info: ImageInfo, errors: List[str],
+             should_cancel: ShouldCancel) -> List[Tuple[int, str, str, Optional[int]]]:
+    """``(offset, codec, how found, declared size)`` of the streams to try, declared payload first."""
+    data = node.data
+    streams: List[Tuple[int, str, str, Optional[int]]] = []
+    seen = set()
+    if info.payload_offset is not None:
+        offset, length = info.payload_offset, info.payload_size
+        if length is None or offset >= len(data) or length > len(data) - offset:
+            errors.append(f"{info.kind}: the declared payload ({offset:#x}, {length} bytes) runs past the end of "
+                          f"the {len(data)}-byte input")
+        else:
+            codec = info.codec or sniff(data, offset)
+            if codec is None:
+                errors.append(f"{info.kind}: the declared payload at {offset:#x} has no known compression magic")
+            else:
+                streams.append((offset, codec, "declared", length))
+                seen.add(offset)
+    scanned = []
+    ticker = Ticker(should_cancel)
+    for codec, magic in MAGICS:
+        plausible = 0
+        for hit in find_iter(data, magic, limit=MAX_RAW_HITS, should_cancel=should_cancel):
+            ticker.tick()
+            if hit not in seen and sniff(data, hit) == codec:
+                scanned.append((hit, codec, "magic", None))
+                seen.add(hit)
+                plausible += 1
+                if plausible >= MAX_HITS:
+                    break
+    streams.extend(sorted(scanned))
+    return streams
+
+
+def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decoder]], max_out: int,
+            max_decodes: int, max_depth: int, errors: List[str], should_cancel: ShouldCancel,
+            progress: Progress) -> Iterator[Tuple[str, object]]:
+    info = identify(node.data)
+    elf_info: Optional[ElfInfo] = None
+    hints = [info.arch, node.inherited]
+    warnings: List[str] = []
+    if info.kind == "elf":
+        try:
+            elf_info = parse_elf(node.data)
+            hints.append(arch_hint(elf_info, "ELF payload"))
+            warnings.extend(elf_info.warnings)
+        except ParseError as exc:
+            errors.append(f"{_where(node)}: not a usable ELF file: {exc}")
+    hint = merge_hints(*hints)
+    yield "payload", KernelPayload(node.data, node.layers, hint, elf_info, tuple(warnings) + tuple(info.notes))
+    if node.depth >= max_depth:
+        return
+    child_hint = ArchHint(hint.machine, hint.bits, hint.big_endian, "wrapper ELF") if elf_info is not None else hint
+    for offset, codec, how, declared in _streams(node, info, errors, should_cancel):
+        if budget.decodes >= max_decodes:
+            errors.append(f"{_where(node)}: more compressed streams than the {max_decodes} that are decoded")
+            return
+        poll(should_cancel)
+        where = f"{_where(node)}: {codec} stream at {offset:#x}"
+        try:
+            decode_stream(codec, node.data, offset, max_out=TRIAL_OUTPUT, external=decoders,
+                          should_cancel=should_cancel)
+        except LimitError:
+            pass  # more than the trial's 64 KiB: a real stream so far
+        except UnsupportedError as exc:
+            errors.append(f"{where}: {exc.message}")
+            continue
+        except ParseError as exc:
+            if how == "declared":
+                errors.append(f"{where}: {exc.message}")
+            continue
+        room = MAX_TOTAL_OUTPUT - budget.output
+        if room <= 0:
+            errors.append(f"{_where(node)}: the streams decoded so far add up to {MAX_TOTAL_OUTPUT} bytes; no more "
+                          "are decoded")
+            return
+        budget.decodes += 1
+        if progress is not None:
+            progress(f"Decompressing the {codec} stream at {offset:#x}")
+        try:
+            decoded = decode_stream(codec, node.data, offset, max_out=min(max_out, room), external=decoders,
+                                    should_cancel=should_cancel, progress=progress)
+        except ParseError as exc:
+            errors.append(f"{where}: {exc.message}")
+            continue
+        budget.output += len(decoded.data)
+        notes = []
+        if not decoded.complete:
+            notes.append(decoded.note)
+        elif decoded.note:
+            notes.append(decoded.note)
+        if declared is not None:
+            # A bzImage's payload_length and a gzip zboot payload include the 4-byte size the build appends; an
+            # EFI zboot header declares the other codecs' payload without it (Makefile.zboot's size length).
+            appended = info.kind == "efi-zboot" and codec != "gzip"
+            trailer = size_trailer(node.data, offset + declared - (0 if appended else 4))
+            if trailer is not None and trailer != len(decoded.data) & 0xFFFFFFFF:
+                notes.append(f"the appended size ({trailer}) differs from the {len(decoded.data)} bytes decoded")
+        elif size_trailer(node.data, offset + decoded.consumed) == len(decoded.data) & 0xFFFFFFFF:
+            notes.append("the appended size matches")
+        layer = Layer(codec, offset, decoded.consumed, "; ".join(n for n in notes if n))
+        yield "child", _Node(decoded.data, node.layers + (layer,), node.depth + 1, child_hint)
+
+
+def _where(node: _Node) -> str:
+    return " > ".join(f"{layer.kind}@{layer.offset:#x}" for layer in node.layers)
+
+
+def candidates(data: bytes, decoders: Optional[Mapping[str, Decoder]] = None, *, max_out: int = MAX_OUTPUT,
+               max_decodes: int = MAX_DECODES, max_depth: int = MAX_DEPTH, errors: Optional[List[str]] = None,
+               should_cancel: ShouldCancel = None, progress: Progress = None) -> Iterator[KernelPayload]:
+    """Yield ``data`` itself, then every payload unwrapped from it, depth first, lazily.
+
+    Problems with a stream (corrupt, unsupported, over the size cap) are
+    appended to ``errors`` and the next candidate is tried;
+    :class:`AnalysisCancelled` propagates.
+    """
+    if not isinstance(data, bytes):
+        data = bytes(data)
+    if max_depth < 0 or max_decodes < 0 or max_depth > MAX_DEPTH:
+        raise ValueError("max_depth must be 0 to 3 and max_decodes non-negative")
+    sink: List[str] = errors if errors is not None else []
+    budget = _Budget()
+    root = _Node(data, (Layer("input", 0, len(data), identify(data).kind),), 0, ArchHint())
+    stack = [_events(root, budget, decoders, max_out, max_decodes, max_depth, sink, should_cancel, progress)]
+    while stack:
+        try:
+            kind, value = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if kind == "payload":
+            yield value  # type: ignore[misc]
+        else:
+            node: _Node = value  # type: ignore[assignment]
+            stack.append(_events(node, budget, decoders, max_out, max_decodes, max_depth, sink, should_cancel,
+                                 progress))

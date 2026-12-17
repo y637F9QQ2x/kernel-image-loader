@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Kernel Image Loader",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Load raw Linux kernel images with kallsyms names",
+  "longdescription": "Finds the kernel inside a raw Linux or Android kernel image that is open in Binary Ninja, decodes its kallsyms tables without /proc/kallsyms, maps the kernel at its link address and names its functions and data.\n\n## Features\n\n- Unwraps x86 bzImage, ARM zImage, EFI zboot, arm64 and RISC-V Image files, ELF-wrapped vmlinuz (MIPS, PowerPC), stripped vmlinux files and whole-file streams. gzip, xz, LZMA and bzip2 are decoded with the Python standard library, the LZ4 legacy frame (Image.lz4) in pure Python, and zstd with Binary Ninja's own Zstd transform after bounding its output from the frame headers.\n- Decodes the kallsyms tables of kernels from before 4.6 (absolute addresses) to 7.x (offsets relative to their own place, without a relative base): base-relative offsets with and without absolute per-CPU values, 2-byte name lengths (6.1), kallsyms_seqs_of_names (6.2), the names-first table order (6.4), 32-bit and 64-bit, both byte orders, and uncompressed name tables.\n- Picks the Binary Ninja platform (Thumb-2 kernels are recognized from their code), derives the load address from the kallsyms table symbols, the ELF program headers or _text, and maps the kernel with memory regions and sections when the view does not already map it there.\n- Creates functions at text symbols (not at __pfx_ padding labels or section boundaries), names data, lists aliases in comments, types linux_banner and the kallsyms tables, and stores a summary in the view's metadata. The changes are one undo step; running it again adds nothing.\n\n## Usage\n\nOpen the kernel image (in the view Binary Ninja offers for it, or with Open with Options and a platform), then run Plugins > Kernel Image Loader > Load Kernel Image. Plugins > Kernel Image Loader > Show Report (No Changes) only reports what was found. Both commands run in the background with Cancel. Settings are under Settings > Kernel Image Loader.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

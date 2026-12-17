@@ -1,0 +1,275 @@
+# Kernel Image Loader
+
+Finds the kernel inside a raw Linux or Android kernel image that is open in
+Binary Ninja, decodes its kallsyms tables without `/proc/kallsyms`, maps the
+kernel at its link address and names its functions and data.
+
+The commands are in the `Plugins > Kernel Image Loader` menu; the settings are
+under `Settings > Kernel Image Loader` (keys `kernel_image_loader.*`); log
+messages come from the `Kernel Image Loader` logger.
+
+## Features
+
+- **Unwrapping.** The plugin reads the whole file behind the open view (Binary
+  Ninja's PE view of a bzImage or EFI zboot image, the ELF view of a stripped
+  `vmlinux`, or a Mapped view from Open with Options) and looks for the kernel:
+  in the file itself, in the payload a header declares (the x86 setup header's
+  `payload_offset`, the EFI zboot header), and in compressed streams found by
+  their magic bytes (ARM zImage, ELF-wrapped `vmlinuz` of MIPS and PowerPC,
+  `Image.gz`, `Image.lz4` and other whole-file streams). gzip, xz, LZMA and bzip2
+  are decoded with the Python standard library, the LZ4 legacy frame of
+  `Image.lz4` in pure Python, and zstd with Binary Ninja's own Zstd transform
+  (the plugin first measures the frame and bounds its output from the block
+  headers). An xz stream with a branch filter that Python's `lzma` does not
+  know (arm64 or RISC-V BCJ on an older liblzma) goes to Binary Ninja's XZ
+  transform once its exact size has been read from the LZMA2 chunk headers.
+- **kallsyms without `/proc/kallsyms`.** The token table is found from its
+  single-character digit (or letter) tokens and accepted only when the exact
+  `kallsyms_token_index` follows it; the markers, the names and
+  `kallsyms_num_syms` are found from there, and every marker must match the
+  names. Supported layouts: absolute `kallsyms_addresses` (before 4.6),
+  base-relative `kallsyms_offsets` with and without absolute per-CPU values,
+  2-byte name lengths (6.1), `kallsyms_seqs_of_names` between the markers and
+  the token table (6.2, 6.3), the names-first table order (6.4 and later, also
+  with absolute per-CPU values as x86_64 has it up to 6.14), `kallsyms_offsets`
+  relative to their own place with no `kallsyms_relative_base` (7.0 and later),
+  32-bit and 64-bit, both byte orders, 4-byte and pointer-size markers and
+  counts, and uncompressed (identity) token tables. When the kernel lists the
+  tables' own symbols, they cross-check the reading.
+- **Loading.** The architecture comes from the ELF payload, the wrapper ELF, the
+  image header or the EFI zboot PE header, in that order; the platform is
+  `linux-x86`, `linux-x86_64`, `linux-armv7`, `linux-armv7eb` (a Thumb-2 kernel,
+  recognized from the first instruction of its functions, gets `linux-thumb2`
+  functions), `linux-aarch64`, `linux-mips`, `linux-mipsel`, `linux-mips64`,
+  `linux-ppc32`, `linux-ppc32_le`, `linux-ppc64`, `linux-ppc64_le`,
+  `linux-rv32gc` or `linux-rv64gc`. The load address comes from the ELF program
+  headers (the PT_LOAD that holds `_text`, not a per-CPU segment linked at 0),
+  from a kallsyms table symbol and the offset where that table was found
+  (exact), or from `_text` at the start of the image. When the view does not
+  already show the kernel there, the plugin adds memory regions at the link
+  address (one per PT_LOAD, or split at `_etext`, `__start_rodata`,
+  `__init_begin`, `__init_end`, `_sdata`, `_edata` and `__bss_start` for a raw
+  image, with the bss up to `_end`) and sections named `kernel:<name>`. A region
+  that would overlap the view's own mapping is not added, and nothing is named
+  inside it.
+- **Naming.** Functions are created at text symbols (types `T`, `t`, `W`) and
+  data symbols are defined for the rest. `__pfx_` padding labels, `__cfi_`
+  stubs, mapping symbols (`$x`, `$d`, ...) and absolute symbols are skipped, and
+  section-boundary labels (`_etext`, `__bss_start`, `__start_*`, ...) never
+  become functions or the main name of an address that has a real name. When
+  several names share an address, one is used and the others are listed in a
+  `[kernel-image-loader]` comment. `linux_banner` and the kallsyms tables are
+  typed, and the start of the kernel gets a comment with the version and the
+  load address.
+- One command changes the view in one undo step (the stored summary
+  included); cancelling undoes it. Existing names, data you typed differently
+  and existing regions and functions are kept, so running it again adds
+  nothing: it only refreshes the summary in the view's metadata, without
+  marking the database as changed.
+
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`) once it
+is listed there, or copy (or clone) this repository into the Binary Ninja
+user plugin directory (`Plugins > Open Plugin Folder...`) and restart Binary
+Ninja. It needs Binary Ninja build 10601 or later with Python 3 and no other
+packages.
+
+## Usage
+
+| Command | What it does |
+|---|---|
+| Plugins > Kernel Image Loader > Load Kernel Image | Finds the kernel and its kallsyms tables in the file behind the view, maps it at its link address if needed, creates functions and names, and shows a report. |
+| Plugins > Kernel Image Loader > Show Report (No Changes) | The same analysis, reported without changing the view. |
+
+How to open the image:
+
+- **bzImage or EFI zboot image:** open it normally. Binary Ninja shows the EFI
+  stub as a PE file; the plugin adds the kernel next to it at its link address
+  and creates its functions with the kernel's platform.
+- **Stripped `vmlinux`:** open it normally; the ELF view already maps the
+  kernel, so only functions, names, types and comments are added.
+- **`Image`, `Image.gz`, `Image.lz4`, ARM `zImage`, a headerless image:** use
+  `File > Open with Options`, choose the Mapped view and the kernel's platform
+  (any image base works: the kernel is added at its own link address). For a
+  headerless image (an ARM `Image` without a header, a MIPS `vmlinux.bin`) the
+  platform you choose there, or the `Platform override` setting, says what the
+  kernel is.
+- The Raw view cannot hold the kernel's mapping; the command says how to open
+  the file instead.
+
+### Scripting
+
+A load stores a summary in the view metadata under
+`kernel_image_loader.state` (`format` is `kernel-image-loader-state` and
+`version` is `1`; treat anything else as absent). Its integers are never
+negative; `kallsyms.relative_base` is present only when the kernel has one:
+
+```python
+info = bv.query_metadata("kernel_image_loader.state")
+info["kernel_version"], info["image_base"], info["kallsyms"]["count"]
+```
+
+The analysis in `kernel_image_loader.core` works without Binary Ninja:
+
+```python
+from kernel_image_loader.core.pipeline import analyze
+
+analysis = analyze(open("bzImage", "rb").read())
+print(analysis.plan.platform, hex(analysis.plan.image_base))
+for symbol in analysis.plan.symbols[:10]:
+    print(hex(symbol.address), symbol.kind, symbol.name)
+```
+
+### Measured
+
+| Kernel | Result |
+|---|---|
+| WSL2 kernel 6.18.33.1 (x86_64 bzImage with a gzip ELF payload, 17,334,784 bytes) | 206,765 kallsyms entries decoded; all 206,765 equal the running kernel's `/proc/kallsyms` lines for the kernel image (name, type, and address minus the KASLR offset); load address 0xffffffff81000000; analysis about 2 seconds. |
+
+Every other format and layout above is covered by synthetic images that the
+tests build.
+
+## Settings
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `kernel_image_loader.platform` | Platform override | (empty) | A Binary Ninja platform name used instead of the detected one, for example `linux-aarch64`. |
+| `kernel_image_loader.createFunctions` | Create functions | true | Create a function at every text symbol; off applies the names only. |
+| `kernel_image_loader.showReport` | Show report | true | Show a Markdown report after Load Kernel Image (Show Report always shows one). |
+
+## Limitations
+
+- Kernels built without `CONFIG_KALLSYMS` have no tables to read; the report
+  then says what was unwrapped and that nothing was found. Kernel modules,
+  initramfs images and memory dumps are not handled.
+- LZO (`lzop`) payloads are reported, not decoded. zstd needs Binary Ninja's
+  Zstd transform (present in current builds). The zstd path, and the xz path
+  for branch filters Python's `lzma` lacks, have been tested against a
+  stand-in of the Binary Ninja API only, not yet against Binary Ninja's own
+  transforms.
+- Kernels 7.0 and later (`kallsyms_offsets` relative to their own place) and
+  Thumb-2 kernels (recognized from the code, because `nm` clears the Thumb bit
+  of function symbols) are handled as their formats are documented, and tested
+  on synthetic images only; no real 7.x or Thumb-2 image has been checked yet.
+- Binary Ninja 6.0 has no Linux platform for big-endian aarch64,
+  little-endian mips64, LoongArch or s390: those kernels are reported with
+  their symbols, and set `Platform override` to a suitable platform to apply
+  them.
+- A headerless image without kallsyms table symbols is assumed to start at
+  `_text`; when nothing says where the kernel is linked, the usual address for
+  the architecture is used and the report says it is assumed. Other containers
+  (an Android `boot.img`, for example) are only searched for the compressed
+  streams inside them; Container Formats Pack can unpack them first.
+- kallsyms does not record where functions end, so a few labels inside
+  assembly routines become separate functions.
+- Files larger than 512 MiB are not read (a `vmlinux` with debug information
+  already has its symbols). Each decompressed stream is limited to 256 MiB and
+  all of them together to 512 MiB, an LZMA or xz dictionary may not exceed
+  256 MiB, and for each codec only the first 256 streams with a plausible
+  header (among the first 65,536 magic-byte hits) are tried. The kallsyms
+  search has a fixed work budget per buffer, so input built to slow it down
+  ends with a note in the report.
+
+## Prior art
+
+Recovering symbols from the kallsyms tables of a raw kernel image is work that
+others did and shared long before this plugin existed, and they deserve the
+credit for it. Kernel Image Loader is a modest helper that applies the same idea
+to the view that is already open in Binary Ninja; the tools below cover a great
+deal that it does not. Many thanks to their authors:
+
+- [vmlinux-to-elf](https://github.com/marin-m/vmlinux-to-elf) by marin-m (GNU GPL
+  v3) turns a raw kernel (vmlinux, vmlinuz, bzImage, zImage) into an ELF file
+  with the recovered function and variable symbols, for many architectures and
+  compression formats; Binary Ninja opens that ELF file directly. Kernel Image
+  Loader writes no new file and applies the symbols to the open view instead.
+- [kallsyms](https://github.com/zznop/bn-kallsyms) by Brandon Miller (zznop; MIT
+  according to its plugin.json) applies `/proc/kallsyms` output taken from a
+  running system to a kernel in Binary Ninja, and
+  [BN KConfig Recover](https://github.com/zznop/bn-kconfig-recover) by the same
+  author (MIT license) recovers the kernel build configuration.
+- [droidimg](https://github.com/nforest/droidimg) by nforest loads Android kernel
+  images with their kallsyms in IDA Pro and radare2, and
+  [GhidraVmlinuxLoader](https://github.com/idl3r/GhidraVmlinuxLoader) by idl3r
+  brings its output to Ghidra (neither repository states a license).
+- [ida-kallsyms](https://github.com/mephi42/ida-kallsyms) by mephi42 finds
+  kallsyms for IDA Pro, Ghidra and standalone use (its repository states no
+  license), and the `kallsyms.py` script in
+  [ghidra_scripts](https://github.com/mumbel/ghidra_scripts) by mumbel (Apache-2.0
+  license) applies kallsyms in Ghidra.
+- [IDA-Android-Kernel-Symbolizer](https://github.com/dayzerosec/IDA-Android-Kernel-Symbolizer)
+  by dayzerosec (MIT license) and
+  [import-kallsyms](https://github.com/XMCVE/import-kallsyms) by XMCVE
+  (Apache-2.0 license) import `/proc/kallsyms` output into IDA Pro.
+- [static_kallsyms](https://github.com/laginimaineb/static_kallsyms) by
+  laginimaineb (its LICENSE file holds the GNU GPL v2 text),
+  [KallRecon](https://github.com/Dere3046/KallRecon) by Dere3046 (GNU GPL v2) and
+  [KernelKatana](https://github.com/Has-X/KernelKatana) by Has-X (GNU GPL v3)
+  rebuild kallsyms or symbolized ELF files from kernel images.
+- [bn_vmlinux_2_elf](https://github.com/v1X3Q0/bn_vmlinux_2_elf) by v1X3Q0 (MIT
+  according to its plugin.json) and
+  [binja_android_kernel](https://github.com/lucasduffey/binja_android_kernel) by
+  Lucas Duffey (lucasduffey; MIT according to its plugin.json) are earlier
+  Binary Ninja scripts for kernel images.
+- [mquire](https://github.com/trailofbits/mquire) by Trail of Bits (Apache-2.0
+  license) and [kallsyms-extractor](https://github.com/pagabuc/kallsyms-extractor)
+  by pagabuc (Apache-2.0 license) read kallsyms from memory dumps.
+- The feature request
+  [binaryninja-api#2953](https://github.com/Vector35/binaryninja-api/issues/2953)
+  on Vector 35's issue tracker asks for Android kernel image support in Binary
+  Ninja itself.
+
+No code from these projects is used; this implementation follows the public
+Linux boot protocol documentation (`Documentation/arch/x86/boot.rst`,
+`Documentation/arch/arm64/booting.rst`, `Documentation/arch/arm/booting.rst`,
+`Documentation/arch/riscv/boot-image-header.rst`), the LZ4 frame and block
+format descriptions, RFC 1952 and RFC 8878, the xz file format
+specification, and the kallsyms table layout as found in kernel images. Kernel
+Image Loader is
+not affiliated with or endorsed by any of these projects, their authors, Trail
+of Bits or Vector 35.
+
+## Development
+
+The core in `kernel_image_loader/core/` uses only the Python standard library.
+The tests replace Binary Ninja with a stand-in of its Python API
+(`tests/fake_binaryninja`), so no Binary Ninja installation is needed:
+
+```
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
+```
+
+No kernel image is stored in the repository: `tests/kernelfixtures.py` builds
+every test image in memory (synthetic symbol sets, a token compressor of its
+own, the kallsyms layouts, raw and ELF kernels, and the containers and codecs
+above; LZ4 and zstd test data come from small encoders written for the tests).
+Tests that need something outside the repository are skipped unless an
+environment variable turns them on:
+
+| Variable | Effect |
+|---|---|
+| `KERNEL_IMAGE_LOADER_REAL_BINARIES` | `1`: analyzes the WSL2 kernel (`%ProgramFiles%/WSL/tools/kernel`) when it is installed. |
+| `KERNEL_IMAGE_LOADER_SAMPLES` | A directory: analyzes every file below it. |
+| `KERNEL_IMAGE_LOADER_REFERENCE` | A directory of `<sample name>.kallsyms` files (`/proc/kallsyms` of the same kernel) compared with the decoded symbols of the samples. |
+| `KERNEL_IMAGE_LOADER_PERF` | `1`: checks a wall-clock bound on the WSL2 kernel analysis. |
+| `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in with its sources (the usual install locations are tried without it). |
+
+## License
+
+Third-party material and credits, with thanks:
+
+- `.github/workflows/release.yml` is the release workflow of
+  [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT
+  license), copied unmodified as its header invites; its notice is in
+  `.github/PROVENANCE.md`.
+- The stand-in in `tests/fake_binaryninja/` was written for these tests and
+  contains no code of Binary Ninja, but it repeats names, signatures and
+  enumeration values of the Binary Ninja Python API
+  ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api), MIT
+  license, Copyright (c) 2015-2026 Vector 35 Inc); its notice is in
+  `tests/fake_binaryninja/PROVENANCE.md`.
+
+MIT, see [LICENSE](LICENSE).
