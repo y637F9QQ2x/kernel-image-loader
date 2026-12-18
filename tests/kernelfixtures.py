@@ -10,12 +10,14 @@
   with absolute per-CPU values (their symbols typed ``A`` as ``--absolute-percpu``
   makes them), 6.1 big names, 6.2 seqs between the markers and the token table, 6.4
   names first, names first with absolute per-CPU values (x86_64 6.4 to 6.14), offsets
-  without a relative base, 7.0 place-relative offsets, identity tokens), in 32/64-bit,
-  little/big endian, 4/8-byte markers.
+  without a relative base, 7.0 place-relative offsets, the 7.0 absolute 32-bit
+  addresses of a kernel that is not relocatable (``abs-offsets``, not in the
+  matrix), identity tokens), in 32/64-bit, little/big endian, 4/8-byte markers.
 * Function entries hold an ARM (or, for Thumb-2 kernels, a Thumb-2) prologue; like
   ``nm``, the symbol addresses of Thumb functions are even unless ``thumb_bit`` asks
   for the Thumb bit.
-* Raw images (arm64 and RISC-V headers, headerless), ELF32/64 images, and the
+* Raw images (arm64 and RISC-V headers, headerless, a RISC-V Image whose head page
+  comes before _text), ELF32/64 images, and the
   containers and codecs the plugin unwraps: bzImage, ARM zImage, EFI zboot, an
   ELF-wrapped vmlinuz, gzip, xz, LZMA, bzip2, an LZ4 legacy frame (from a test-only
   greedy encoder written from the LZ4 block format description) and zstd frames of
@@ -43,7 +45,9 @@ BASE32 = 0xC0008000
 LAYOUTS = ("absolute", "relative", "percpu", "seqs", "names-first", "nf-percpu", "anchored", "place-relative")
 #: Layouts whose kallsyms_offsets hold absolute per-CPU values (negative), and those after the token index.
 PERCPU_LAYOUTS = ("percpu", "nf-percpu")
-NAMES_FIRST_LAYOUTS = ("names-first", "nf-percpu", "anchored", "place-relative")
+NAMES_FIRST_LAYOUTS = ("names-first", "nf-percpu", "anchored", "place-relative", "abs-offsets")
+#: Layouts without kallsyms_relative_base.
+NO_BASE_LAYOUTS = ("absolute", "anchored", "place-relative", "abs-offsets")
 #: The first instruction of every synthetic function: push {r4, lr} (ARM) or push {r4-r6, lr}; mov r4, r0 (Thumb-2).
 ARM_ENTRY = b"\x10\x40\x2d\xe9"
 THUMB_ENTRY = b"\x70\xb5\x04\x46"
@@ -175,7 +179,7 @@ def symbol_set(spec: Spec) -> List[Tuple[str, str, object]]:
             out.append(("kallsyms_addresses", "R", ("table", "kallsyms_addresses")))
         else:
             out.append(("kallsyms_offsets", "R", ("table", "kallsyms_offsets")))
-        if spec.layout not in ("absolute", "anchored", "place-relative"):
+        if spec.layout not in NO_BASE_LAYOUTS:
             out.append(("kallsyms_relative_base", "R", ("table", "kallsyms_relative_base")))
         if spec.layout in ("seqs",) + NAMES_FIRST_LAYOUTS and spec.seqs:
             out.append(("kallsyms_seqs_of_names", "R", ("table", "kallsyms_seqs_of_names")))
@@ -307,6 +311,8 @@ def build_block(symbols: Sequence[Tuple[str, str, int]], spec: Spec, *, percpu: 
     elif spec.layout == "place-relative":  # 7.0: address = &kallsyms_offsets[i] + offsets[i]
         place = rb if offsets_va is None else offsets_va
         offsets_bytes = b"".join(_int(a - (place + 4 * i), 4, big, signed=True) for i, a in enumerate(addresses))
+    elif spec.layout == "abs-offsets":  # 7.0, 32-bit and not relocatable: kallsyms_offsets[i] is the address
+        offsets_bytes = b"".join(_int(a, 4, big) for a in addresses)
     else:
         offsets_bytes = b"".join(_int(a - rb, 4, big, signed=False) for a in addresses)
     by_name = sorted(range(count), key=lambda i: texts[i][1:])
@@ -341,7 +347,7 @@ def build_block(symbols: Sequence[Tuple[str, str, int]], spec: Spec, *, percpu: 
         data += piece
     data += bytes(-len(data) % ptr)
     return Block(bytes(data), offsets, [(n, t, a) for n, t, a in order],
-                 None if spec.layout in ("absolute", "anchored", "place-relative") else rb, tokens)
+                 None if spec.layout in NO_BASE_LAYOUTS else rb, tokens)
 
 
 # --------------------------------------------------------------------------- raw images
@@ -422,6 +428,16 @@ def kernel_image(spec: Spec) -> KernelImage:
     return KernelImage(prefix + bytes(image), spec, base, symbols, offsets, spec.prefix + RODATA,
                        block.relative_base, base + edata, base + edata + 0x1000,
                        {"init": base + init, "data": base + data, "block": spec.prefix + BLOCK})
+
+
+def riscv_image(spec: Spec, head: int = 0x1000) -> Tuple[bytes, KernelImage]:
+    """A RISC-V Image as the kernel's linker script lays it out: _start (the Image header) at offset 0, the head
+    text padded with zero bytes up to _text, ``head`` bytes later.  ``spec.base`` is _text's address."""
+    image = kernel_image(spec)
+    page = bytearray(head)
+    page[0:HEADER_SIZE] = _header(replace(spec, header="riscv"), head + len(image.data))
+    page[HEADER_SIZE:0x100] = bytes(range(0x40, 0x80)) * 3  # head code, then zero padding up to _text
+    return bytes(page) + image.data, image
 
 
 # --------------------------------------------------------------------------- ELF

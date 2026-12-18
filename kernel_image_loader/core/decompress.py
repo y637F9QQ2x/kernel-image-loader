@@ -4,22 +4,26 @@ gzip (RFC 1952), xz, LZMA "alone" and bzip2 are decoded with the standard
 library, in chunks of at most :data:`CHUNK` output bytes with a running total
 (:class:`~.errors.LimitError` past ``max_out``) and a cancellation poll per
 chunk; liblzma gets a memory limit (:data:`LZMA_MEMLIMIT`), so a stream that
-declares a huge dictionary is refused instead of allocated.  The LZ4 legacy
-frame (``lz4 -l``, the kernel's ``Image.lz4``) is decoded in pure Python from
-the public LZ4 frame and block format descriptions.  zstd frames are measured
-from their headers (RFC 8878) and handed, exactly delimited and with a proven
-output bound, to an external decoder (Binary Ninja's Zstd transform in the
-plugin).  An xz stream with a filter Python's ``lzma`` does not know goes to
-an external xz decoder only after its exact output size has been read from
-the LZMA2 chunk headers (xz file format specification).  lzop payloads are
-recognized and refused.
+declares a huge dictionary is refused instead of allocated.  An
+:class:`InputMeter` caps the input those decoders may read as well (a trial
+decode of a stream that reads on without producing output ends with
+:class:`~.errors.ParseError`).  The LZ4 legacy frame (``lz4 -l``, the
+kernel's ``Image.lz4``) is decoded in pure Python from the public LZ4 frame
+and block format descriptions.  zstd frames are measured from their headers
+(RFC 8878) and handed, exactly delimited and with a proven output bound, to
+an external decoder (Binary Ninja's Zstd transform in the plugin).  An xz
+stream with a filter Python's ``lzma`` does not know goes to an external xz
+decoder only after its blocks have been walked from the stream header (xz
+file format specification): the LZMA2 chunk headers give the exact output
+size, the walk ends at the index, and the index and the footer after it must
+match the blocks.  lzop payloads are recognized and refused.
 """
 
 from __future__ import annotations
 
 import zlib
 from dataclasses import dataclass
-from typing import Callable, Mapping, Optional, Tuple
+from typing import Callable, List, Mapping, Optional, Tuple
 
 try:
     import bz2
@@ -31,11 +35,12 @@ except ImportError:  # a Python built without the _lzma extension: xz needs the 
     lzma = None  # type: ignore[assignment]
 
 from .errors import AnalysisCancelled, LimitError, ParseError, UnsupportedError
-from .reader import ByteReader, Ticker, find_iter, poll
+from .reader import ByteReader, Ticker, poll
 
-__all__ = ["CHUNK", "CODECS", "LZ4_BLOCK_MAX", "LZ4_LEGACY_MAGIC", "LZMA_MEMLIMIT", "MAGICS", "MAX_DICTIONARY",
-           "MAX_OUTPUT", "Decoded", "Decoder", "XzStream", "ZstdFrame", "decode_stream", "lz4_block", "lz4_legacy",
-           "sniff", "size_trailer", "xz_stream_size", "xz_uncompressed_size", "zstd_frame_size"]
+__all__ = ["CHUNK", "CODECS", "GZIP_MAX_STRING", "LZ4_BLOCK_MAX", "LZ4_LEGACY_MAGIC", "LZMA_MEMLIMIT", "MAGICS",
+           "MAX_DICTIONARY", "MAX_OUTPUT", "METERED_CHUNK", "Decoded", "Decoder", "InputMeter", "XzStream",
+           "ZstdFrame", "decode_stream", "lz4_block", "lz4_legacy", "sniff", "size_trailer", "xz_stream_size",
+           "xz_uncompressed_size", "zstd_frame_size"]
 
 #: Hard cap on the output of one stream.
 MAX_OUTPUT = 256 << 20
@@ -43,6 +48,10 @@ MAX_OUTPUT = 256 << 20
 CHUNK = 1 << 20
 #: Input bytes handed to a standard-library decoder at once.
 IN_CHUNK = 1 << 20
+#: Input bytes handed at once when an :class:`InputMeter` counts them (a stream that fails early is charged little).
+METERED_CHUNK = 64 << 10
+#: Longest gzip file name or comment (NUL included) :func:`sniff` accepts: a header must end within reach.
+GZIP_MAX_STRING = 4096
 #: Memory liblzma may use for one stream: a 256 MiB dictionary and its state (kernel builds use 64 MiB or less).
 LZMA_MEMLIMIT = (256 + 32) << 20
 #: Largest LZMA dictionary :func:`sniff` accepts.
@@ -95,6 +104,46 @@ class Decoded:
     note: str = ""
 
 
+class InputMeter:
+    """Input bytes the standard-library decoders may read under this meter (``limit``) and how many they read.
+
+    The gzip, xz (through liblzma), LZMA and bzip2 decoders draw every piece
+    of input they are handed from the meter and give back what a stream
+    leaves unread after its end.  A decoder that needs more input than the
+    meter has left raises :class:`ParseError`: within the input it may read,
+    the bytes are not a stream.  The LZ4, zstd and external xz paths are
+    bounded by their output caps and header walks instead and do not use it.
+    """
+
+    __slots__ = ("limit", "used")
+
+    def __init__(self, limit: int) -> None:
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        self.limit = limit
+        self.used = 0
+
+    def grant(self, wanted: int) -> int:
+        """How many of ``wanted`` input bytes may be read now (counted as read)."""
+        granted = max(0, min(wanted, self.limit - self.used))
+        self.used += granted
+        return granted
+
+    def give_back(self, unread: int) -> None:
+        """Return ``unread`` bytes that were handed to a decoder but lie after its stream."""
+        self.used = max(0, self.used - max(0, unread))
+
+
+def _take(meter: Optional[InputMeter], kind: str, offset: int, available: int) -> int:
+    """Input bytes to hand a decoder next; a used-up meter raises :class:`ParseError`."""
+    if meter is None:
+        return min(IN_CHUNK, available)
+    granted = meter.grant(min(METERED_CHUNK, available))
+    if not granted:
+        raise ParseError(f"no {kind} stream ends within the {meter.limit} input bytes this decode may read", offset)
+    return granted
+
+
 def _is_dictionary_size(value: int) -> bool:
     if value < 4096 or value > MAX_DICTIONARY:
         return False
@@ -102,12 +151,30 @@ def _is_dictionary_size(value: int) -> bool:
     return value == low or value == low * 3
 
 
+def _gzip_header_ends(reader: ByteReader, offset: int, flags: int) -> bool:
+    """Whether the optional gzip header fields (RFC 1952) end inside the data, the strings within reach."""
+    position = offset + 10
+    if flags & 0x04:  # FEXTRA: a 16-bit length and that many bytes
+        if not reader.contains(position, 2):
+            return False
+        position += 2 + reader.u16(position)
+    for flag in (0x08, 0x10):  # FNAME, FCOMMENT: NUL-terminated, found by one bounded search each
+        if flags & flag:
+            stop = bytes(reader.view[position:position + GZIP_MAX_STRING]).find(b"\x00")
+            if stop < 0:
+                return False
+            position += stop + 1
+    if flags & 0x02:  # FHCRC
+        position += 2
+    return position <= reader.size
+
+
 def sniff(data: bytes, offset: int) -> Optional[str]:
     """The codec whose stream plausibly starts at ``offset`` (magic plus header sanity), else ``None``."""
     reader = ByteReader(data)
     head = bytes(reader.view[offset:offset + 16]) if 0 <= offset <= reader.size else b""
     if head.startswith(b"\x1f\x8b\x08") and len(head) >= 10:
-        return "gzip" if head[3] & 0xE0 == 0 else None
+        return "gzip" if head[3] & 0xE0 == 0 and _gzip_header_ends(reader, offset, head[3]) else None
     if head.startswith(XZ_MAGIC) and len(head) >= 12:
         return "xz" if head[6] == 0 and head[7] in (0x00, 0x01, 0x04, 0x0A) else None
     if head.startswith(b"\x5d\x00\x00") and len(head) >= 13:
@@ -151,7 +218,8 @@ def _memory_limited(message: str) -> bool:
     return "memory usage limit" in message.lower()
 
 
-def _zlib_stream(data: bytes, offset: int, max_out: int, should_cancel: ShouldCancel, progress: Progress) -> Decoded:
+def _zlib_stream(data: bytes, offset: int, max_out: int, should_cancel: ShouldCancel, progress: Progress,
+                 meter: Optional[InputMeter] = None) -> Decoded:
     decoder = zlib.decompressobj(31)
     out = bytearray()
     position = offset
@@ -161,7 +229,7 @@ def _zlib_stream(data: bytes, offset: int, max_out: int, should_cancel: ShouldCa
         while not decoder.eof:
             poll(should_cancel)
             if not tail and position < end:
-                tail = data[position:position + IN_CHUNK]
+                tail = data[position:position + _take(meter, "gzip", offset, end - position)]
                 position += len(tail)
             piece = decoder.decompress(tail, _room(max_out, len(out)))
             tail = decoder.unconsumed_tail
@@ -177,11 +245,13 @@ def _zlib_stream(data: bytes, offset: int, max_out: int, should_cancel: ShouldCa
         if not out:
             raise ParseError("truncated gzip stream", offset)
         return Decoded(bytes(out), position - offset, False, "the gzip stream is truncated")
+    if meter is not None:
+        meter.give_back(len(decoder.unused_data))
     return Decoded(bytes(out), position - offset - len(decoder.unused_data))
 
 
 def _chunked(kind: str, decoder, data: bytes, offset: int, max_out: int, should_cancel: ShouldCancel,
-             progress: Progress) -> Decoded:
+             progress: Progress, meter: Optional[InputMeter] = None) -> Decoded:
     """Drive an ``lzma``/``bz2`` decompressor object (``needs_input``/``eof``/``unused_data``) in bounded chunks."""
     out = bytearray()
     position = offset
@@ -191,7 +261,7 @@ def _chunked(kind: str, decoder, data: bytes, offset: int, max_out: int, should_
         if decoder.needs_input:
             if position >= end:
                 break
-            chunk = data[position:position + IN_CHUNK]
+            chunk = data[position:position + _take(meter, kind, offset, end - position)]
             position += len(chunk)
         else:
             chunk = b""
@@ -203,6 +273,8 @@ def _chunked(kind: str, decoder, data: bytes, offset: int, max_out: int, should_
         if not out:
             raise ParseError(f"truncated {kind} stream", offset)
         return Decoded(bytes(out), position - offset, False, f"the {kind} stream is truncated")
+    if meter is not None:
+        meter.give_back(len(decoder.unused_data))
     return Decoded(bytes(out), position - offset - len(decoder.unused_data))
 
 
@@ -238,6 +310,15 @@ class XzStream:
     index: int
 
 
+@dataclass(frozen=True, slots=True)
+class _XzBlocks:
+    """What a walk over an xz stream's blocks found: the index offset, the output size and each unpadded size."""
+
+    index: int
+    total: int
+    unpadded: Tuple[int, ...]
+
+
 def _varint(reader: ByteReader, position: int) -> Tuple[int, int]:
     value = 0
     for shift in range(0, 63, 7):
@@ -249,76 +330,41 @@ def _varint(reader: ByteReader, position: int) -> Tuple[int, int]:
     raise ParseError("overlong xz index integer", position)
 
 
-def xz_stream_size(data: bytes, offset: int, *, should_cancel: ShouldCancel = None) -> XzStream:
-    """The length of the xz stream at ``offset`` (to its footer) and its uncompressed size from the index.
-
-    The footer is found by its ``YZ`` magic and checked by its CRC32, its
-    stream flags (equal to the header's) and the index it points back to.
-    The index's sizes are not trusted for anything but a consistency check.
-    """
-    reader = ByteReader(data)
-    if reader.bytes_at(offset, 6) != XZ_MAGIC:
-        raise ParseError("not an xz stream", offset)
-    flags = reader.bytes_at(offset + 6, 2)
-    for hit in find_iter(data, b"YZ", offset + 24, limit=4096, should_cancel=should_cancel):
-        footer = hit + 2 - 12
-        if (hit + 2 - offset) % 4 or reader.bytes_at(footer + 8, 2) != flags:
-            continue
-        if zlib.crc32(reader.bytes_at(footer + 4, 6)) != reader.u32(footer):
-            continue
-        backward = (int.from_bytes(reader.bytes_at(footer + 4, 4), "little") + 1) * 4
-        index = footer - backward
-        if index < offset + 12 or reader.u8(index) != 0:
-            continue
-        count, position = _varint(reader, index + 1)
-        if 2 * count > backward:
-            continue
-        total = 0
-        ticker = Ticker(should_cancel)
-        for _record in range(count):
-            ticker.tick()
-            _unpadded, position = _varint(reader, position)
-            size, position = _varint(reader, position)
-            total += size
-            if position > footer:
-                break
-        else:
-            return XzStream(hit + 2 - offset, total, index)
-    raise ParseError("no xz stream footer found", offset)
-
-
 def _be16(reader: ByteReader, position: int) -> int:
     return int.from_bytes(reader.bytes_at(position, 2), "big")
 
 
-def xz_uncompressed_size(data: bytes, offset: int, stream: Optional[XzStream] = None, max_out: int = MAX_OUTPUT, *,
-                         should_cancel: ShouldCancel = None) -> int:
-    """The exact output size of the xz stream at ``offset``, summed from its LZMA2 chunk headers.
+def _xz_blocks(reader: ByteReader, offset: int, index: Optional[int], max_out: int,
+               should_cancel: ShouldCancel) -> _XzBlocks:
+    """Walk the blocks of the xz stream at ``offset`` from the stream header to the index indicator.
 
     Nothing is decoded: every LZMA2 chunk header states how many bytes the
-    chunk unpacks to, and the filters liblzma places before LZMA2 (delta and
-    the branch converters) keep the size.  Each block header's CRC32 is
-    checked, its last filter must be LZMA2, and the blocks must end exactly
-    at the index.  A total over ``max_out``, or more chunks than such an
-    output can need, raises :class:`LimitError` as soon as it is seen.
+    chunk unpacks to and how many it spans, and the filters liblzma places
+    before LZMA2 (delta and the branch converters) keep the size.  Each block
+    header's CRC32 is checked and its last filter must be LZMA2.  With
+    ``index`` the walk must end exactly there.  Blocks and chunks together
+    are capped by what ``max_out`` bytes of output can need, and a total over
+    ``max_out`` raises :class:`LimitError` as soon as it is seen, so the walk
+    costs at most a fixed number of steps whatever the input says.
     """
-    reader = ByteReader(data)
-    if stream is None:
-        stream = xz_stream_size(data, offset, should_cancel=should_cancel)
     check = XZ_CHECK_SIZES[reader.u8(offset + 7) & 0x0F]
-    chunk_cap = max_out // 4096 * LZMA2_CHUNKS_PER_4KIB + EXTRA_BLOCKS
+    cap = max_out // 4096 * LZMA2_CHUNKS_PER_4KIB + EXTRA_BLOCKS
     position = offset + 12
-    total = chunks = 0
+    total = units = 0
+    unpadded: List[int] = []
     ticker = Ticker(should_cancel)
     while True:
         ticker.tick()
-        if position > stream.index:
+        if index is not None and position > index:
             raise ParseError("the xz blocks run past the index", position)
         size_byte = reader.u8(position)
         if size_byte == 0:
-            if position != stream.index:
+            if index is not None and position != index:
                 raise ParseError("the xz index is not where the stream footer says", position)
-            return total
+            return _XzBlocks(position, total, tuple(unpadded))
+        units += 1
+        if units > cap:
+            raise LimitError(f"xz stream has more than {cap} blocks and LZMA2 chunks", offset)
         header = (size_byte + 1) * 4
         reader.check(position, header)
         if zlib.crc32(reader.bytes_at(position, header - 4)) != reader.u32(position + header - 4):
@@ -346,9 +392,9 @@ def xz_uncompressed_size(data: bytes, offset: int, stream: Optional[XzStream] = 
             cursor += 1
             if control == 0:
                 break
-            chunks += 1
-            if chunks > chunk_cap:
-                raise LimitError(f"xz stream has more than {chunk_cap} LZMA2 chunks", offset)
+            units += 1
+            if units > cap:
+                raise LimitError(f"xz stream has more than {cap} blocks and LZMA2 chunks", offset)
             if control in (1, 2):  # uncompressed chunk
                 size = _be16(reader, cursor) + 1
                 cursor += 2 + size
@@ -360,19 +406,89 @@ def xz_uncompressed_size(data: bytes, offset: int, stream: Optional[XzStream] = 
                 raise ParseError(f"invalid LZMA2 chunk control byte {control:#x}", cursor - 1)
             if total > max_out:
                 raise LimitError(f"xz stream decompresses to more than {max_out} bytes", offset)
-            if cursor > stream.index:
+            if index is not None and cursor > index:
                 raise ParseError("LZMA2 chunks run past the xz index", cursor)
+        unpadded.append(cursor - position + check)  # block header, compressed data and check, without padding
         cursor += -(cursor - position) % 4 + check
         position = cursor
 
 
+def _xz_measure(reader: ByteReader, offset: int, max_out: int,
+                should_cancel: ShouldCancel) -> Tuple[XzStream, int]:
+    """The stream (located from its blocks) and the output size its LZMA2 chunk headers give."""
+    if reader.bytes_at(offset, 6) != XZ_MAGIC:
+        raise ParseError("not an xz stream", offset)
+    flags = reader.bytes_at(offset + 6, 2)
+    blocks = _xz_blocks(reader, offset, None, max_out, should_cancel)
+    index = blocks.index
+    count, position = _varint(reader, index + 1)
+    if count != len(blocks.unpadded):
+        raise ParseError(f"the xz index lists {count} blocks, the stream has {len(blocks.unpadded)}", index)
+    total = 0
+    ticker = Ticker(should_cancel)
+    for unpadded in blocks.unpadded:  # as many records as blocks walked: bounded by the walk's cap
+        ticker.tick()
+        listed, position = _varint(reader, position)
+        size, position = _varint(reader, position)
+        if listed != unpadded:
+            raise ParseError("the xz index does not match the size of a block", position)
+        total += size
+    end = position + -(position - index) % 4
+    if reader.bytes_at(position, end - position).strip(b"\x00"):
+        raise ParseError("the xz index padding is not zero", position)
+    if zlib.crc32(reader.bytes_at(index, end - index)) != reader.u32(end):
+        raise ParseError("xz index CRC32 mismatch", end)
+    footer = end + 4
+    if not reader.contains(footer, 12) or reader.bytes_at(footer + 10, 2) != b"YZ" or \
+            reader.bytes_at(footer + 8, 2) != flags:
+        raise ParseError("no xz stream footer after the index", footer)
+    if zlib.crc32(reader.bytes_at(footer + 4, 6)) != reader.u32(footer):
+        raise ParseError("xz stream footer CRC32 mismatch", footer)
+    if (reader.u32(footer + 4) + 1) * 4 != footer - index:
+        raise ParseError("the xz stream footer's backward size does not match the index", footer + 4)
+    return XzStream(footer + 12 - offset, total, index), blocks.total
+
+
+def xz_stream_size(data: bytes, offset: int, *, max_out: int = MAX_OUTPUT,
+                   should_cancel: ShouldCancel = None) -> XzStream:
+    """The length of the xz stream at ``offset`` (to its footer) and its uncompressed size from the index.
+
+    The index is located deterministically: the blocks are walked from the
+    stream header (see :func:`xz_uncompressed_size`) to the index indicator,
+    the index is parsed once (one record per block walked, each unpadded size
+    equal to the block's, its CRC32), and only the footer right after it is
+    accepted (its CRC32, its backward size equal to the index size, the
+    stream flags of the header).  The work is bounded by what ``max_out``
+    bytes of output can need, never by the input.  The index's uncompressed
+    sizes are not trusted for anything but a consistency check.
+    """
+    return _xz_measure(ByteReader(data), offset, max_out, should_cancel)[0]
+
+
+def xz_uncompressed_size(data: bytes, offset: int, stream: Optional[XzStream] = None, max_out: int = MAX_OUTPUT, *,
+                         should_cancel: ShouldCancel = None) -> int:
+    """The exact output size of the xz stream at ``offset``, summed from its LZMA2 chunk headers.
+
+    Nothing is decoded: every LZMA2 chunk header states how many bytes the
+    chunk unpacks to, and the filters liblzma places before LZMA2 (delta and
+    the branch converters) keep the size.  Each block header's CRC32 is
+    checked, its last filter must be LZMA2, and the blocks must end exactly
+    at the index.  A total over ``max_out``, or more blocks and chunks than
+    such an output can need, raises :class:`LimitError` as soon as it is seen.
+    """
+    reader = ByteReader(data)
+    if stream is None:
+        return _xz_measure(reader, offset, max_out, should_cancel)[1]
+    return _xz_blocks(reader, offset, stream.index, max_out, should_cancel).total
+
+
 def _xz(data: bytes, offset: int, max_out: int, external: Optional[Mapping[str, Decoder]],
-        should_cancel: ShouldCancel, progress: Progress) -> Decoded:
+        should_cancel: ShouldCancel, progress: Progress, meter: Optional[InputMeter] = None) -> Decoded:
     message = "this Python has no lzma module"
     if lzma is not None:
         try:
             return _chunked("xz", lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=LZMA_MEMLIMIT), data, offset,
-                            max_out, should_cancel, progress)
+                            max_out, should_cancel, progress, meter)
         except lzma.LZMAError as exc:
             message = str(exc)
         if _memory_limited(message):
@@ -384,8 +500,7 @@ def _xz(data: bytes, offset: int, max_out: int, external: Optional[Mapping[str, 
             raise UnsupportedError("an xz payload needs Python's lzma module or Binary Ninja's XZ transform; neither "
                                    "is available", offset)
         raise UnsupportedError(f"xz stream uses a filter Python's lzma cannot decode ({message})", offset)
-    stream = xz_stream_size(data, offset, should_cancel=should_cancel)
-    size = xz_uncompressed_size(data, offset, stream, max_out, should_cancel=should_cancel)
+    stream, size = _xz_measure(ByteReader(data), offset, max_out, should_cancel)
     if size != stream.uncompressed:
         raise ParseError(f"the xz blocks hold {size} bytes, the index says {stream.uncompressed}", offset)
     result = _external("xz", external, data[offset:offset + stream.size], max_out, offset)
@@ -614,8 +729,12 @@ def zstd_frame_size(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *,
 
 def decode_stream(kind: str, data: bytes, offset: int, *, max_out: int = MAX_OUTPUT,
                   external: Optional[Mapping[str, Decoder]] = None, should_cancel: ShouldCancel = None,
-                  progress: Progress = None) -> Decoded:
-    """Decode the ``kind`` stream at ``offset`` of ``data`` (at most ``max_out`` output bytes)."""
+                  progress: Progress = None, meter: Optional[InputMeter] = None) -> Decoded:
+    """Decode the ``kind`` stream at ``offset`` of ``data`` (at most ``max_out`` output bytes).
+
+    With ``meter``, the standard-library decoders read input only as the
+    meter allows (:class:`InputMeter`); running out raises :class:`ParseError`.
+    """
     if kind not in CODECS:
         raise ValueError(f"unknown codec {kind!r}")
     if max_out <= 0:
@@ -626,18 +745,18 @@ def decode_stream(kind: str, data: bytes, offset: int, *, max_out: int = MAX_OUT
         raise ParseError(f"{kind} stream offset outside the data", offset if offset >= 0 else None)
     try:
         if kind == "gzip":
-            return _zlib_stream(data, offset, max_out, should_cancel, progress)
+            return _zlib_stream(data, offset, max_out, should_cancel, progress, meter)
         if kind == "xz":
-            return _xz(data, offset, max_out, external, should_cancel, progress)
+            return _xz(data, offset, max_out, external, should_cancel, progress, meter)
         if kind == "lzma":
             if lzma is None:
                 raise UnsupportedError("an LZMA payload needs Python's lzma module, which this Python lacks", offset)
             return _chunked("lzma", lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=LZMA_MEMLIMIT), data,
-                            offset, max_out, should_cancel, progress)
+                            offset, max_out, should_cancel, progress, meter)
         if kind == "bzip2":
             if bz2 is None:
                 raise UnsupportedError("a bzip2 payload needs Python's bz2 module, which this Python lacks", offset)
-            return _chunked("bzip2", bz2.BZ2Decompressor(), data, offset, max_out, should_cancel, progress)
+            return _chunked("bzip2", bz2.BZ2Decompressor(), data, offset, max_out, should_cancel, progress, meter)
         if kind == "lz4":
             return lz4_legacy(data, offset, max_out, should_cancel=should_cancel, progress=progress)
         if kind == "zstd":

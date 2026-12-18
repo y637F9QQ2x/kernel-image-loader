@@ -12,8 +12,10 @@ the header-declared payload first, then compressed streams found by their
 magic bytes, in file order.  Unwrapping is iterative (an explicit stack, at
 most :data:`MAX_DEPTH` levels) and bounded (:data:`MAX_DECODES` full
 decodes, :data:`MAX_HITS` plausible streams and :data:`MAX_RAW_HITS` magic
-hits per codec, a 64 KiB trial decode before each full one, and
-:data:`MAX_TOTAL_OUTPUT` decoded bytes in all).
+hits per codec, a 64 KiB trial decode before each full one that may read at
+most :data:`TRIAL_INPUT` bytes, all trials of one buffer reading at most
+twice its size plus :data:`TRIAL_INPUT` in all, and :data:`MAX_TOTAL_OUTPUT`
+decoded bytes in all).
 """
 
 from __future__ import annotations
@@ -21,14 +23,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Iterator, List, Mapping, Optional, Tuple
 
-from .decompress import MAGICS, MAX_OUTPUT, Decoder, decode_stream, size_trailer, sniff
+from .decompress import MAGICS, MAX_OUTPUT, Decoder, InputMeter, decode_stream, size_trailer, sniff
 from .elf import ELF_MAGIC, arch_hint, parse_elf
 from .errors import LimitError, ParseError, UnsupportedError
 from .model import ArchHint, ElfInfo, KernelPayload, Layer
 from .reader import ByteReader, Ticker, find_iter, poll
 
-__all__ = ["MAX_DECODES", "MAX_DEPTH", "MAX_HITS", "MAX_RAW_HITS", "MAX_TOTAL_OUTPUT", "PE_MACHINES", "TRIAL_OUTPUT",
-           "ImageInfo", "candidates", "identify", "merge_hints"]
+__all__ = ["MAX_DECODES", "MAX_DEPTH", "MAX_HITS", "MAX_RAW_HITS", "MAX_TOTAL_OUTPUT", "PE_MACHINES", "TRIAL_INPUT",
+           "TRIAL_OUTPUT", "ImageInfo", "candidates", "identify", "merge_hints"]
 
 MAX_DEPTH = 3
 MAX_DECODES = 4
@@ -37,6 +39,8 @@ MAX_HITS = 256
 #: Magic-byte hits per codec that are looked at (ordinary data holds many ``5d 00 00``).
 MAX_RAW_HITS = 1 << 16
 TRIAL_OUTPUT = 64 << 10
+#: Input one trial decode may read (a real stream gives 64 KiB of output from far less; one bzip2 block is < 3 MB).
+TRIAL_INPUT = 4 << 20
 #: Bytes all decoded streams of one input may add up to (parents stay in memory while children are searched).
 MAX_TOTAL_OUTPUT = 512 << 20
 #: The ARM zImage endianness flag at 0x30, as the kernel stores it in its own byte order.
@@ -219,28 +223,43 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         except ParseError as exc:
             errors.append(f"{_where(node)}: not a usable ELF file: {exc}")
     hint = merge_hints(*hints)
-    yield "payload", KernelPayload(node.data, node.layers, hint, elf_info, tuple(warnings) + tuple(info.notes))
+    yield "payload", KernelPayload(node.data, node.layers, hint, elf_info, tuple(warnings) + tuple(info.notes),
+                                   info.kind)
     if node.depth >= max_depth:
         return
     child_hint = ArchHint(hint.machine, hint.bits, hint.big_endian, "wrapper ELF") if elf_info is not None else hint
+    # Every trial of this buffer draws its input from one allowance: hostile data cannot make hundreds of trials
+    # each read the whole buffer (a gzip header whose file name never ends, a chain of empty stored blocks).
+    allowance = 2 * len(node.data) + TRIAL_INPUT
+    trial_read = 0
     for offset, codec, how, declared in _streams(node, info, errors, should_cancel):
         if budget.decodes >= max_decodes:
             errors.append(f"{_where(node)}: more compressed streams than the {max_decodes} that are decoded")
             return
         poll(should_cancel)
+        if trial_read >= allowance:
+            errors.append(_allowance_used(node, allowance))
+            return
         where = f"{_where(node)}: {codec} stream at {offset:#x}"
+        meter = InputMeter(min(TRIAL_INPUT, allowance - trial_read))
         try:
             decode_stream(codec, node.data, offset, max_out=TRIAL_OUTPUT, external=decoders,
-                          should_cancel=should_cancel)
+                          should_cancel=should_cancel, meter=meter)
         except LimitError:
             pass  # more than the trial's 64 KiB: a real stream so far
         except UnsupportedError as exc:
+            trial_read += meter.used
             errors.append(f"{where}: {exc.message}")
             continue
         except ParseError as exc:
+            trial_read += meter.used
+            if trial_read >= allowance:  # this trial may have been cut short by the allowance, not by its data
+                errors.append(_allowance_used(node, allowance))
+                return
             if how == "declared":
                 errors.append(f"{where}: {exc.message}")
             continue
+        trial_read += meter.used
         room = MAX_TOTAL_OUTPUT - budget.output
         if room <= 0:
             errors.append(f"{_where(node)}: the streams decoded so far add up to {MAX_TOTAL_OUTPUT} bytes; no more "
@@ -276,6 +295,11 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
 
 def _where(node: _Node) -> str:
     return " > ".join(f"{layer.kind}@{layer.offset:#x}" for layer in node.layers)
+
+
+def _allowance_used(node: _Node, allowance: int) -> str:
+    return (f"{_where(node)}: the trial decodes read the {allowance} input bytes allowed for this buffer; the "
+            "remaining streams are not tried")
 
 
 def candidates(data: bytes, decoders: Optional[Mapping[str, Decoder]] = None, *, max_out: int = MAX_OUTPUT,

@@ -11,6 +11,7 @@ import zlib
 
 import pytest
 
+from kernel_image_loader.core import decompress, kallsyms, unwrap
 from kernel_image_loader.core.decompress import decode_stream, lz4_block, zstd_frame_size
 from kernel_image_loader.core.elf import parse_elf
 from kernel_image_loader.core.errors import AnalysisCancelled, LimitError, ParseError
@@ -18,9 +19,10 @@ from kernel_image_loader.core.kallsyms import DIGIT_ANCHOR, find_kallsyms
 from kernel_image_loader.core.mapping import plan_load
 from kernel_image_loader.core.model import ArchHint, Kallsyms, KernelPayload, KsymEntry, Layer
 from kernel_image_loader.core.pipeline import analyze
+from kernel_image_loader.core.reader import ByteReader
 from kernel_image_loader.core.unwrap import candidates
 
-from kernelfixtures import Spec, bzimage, efi_zboot, elf_file, kernel_image, zstd_frame
+from kernelfixtures import DECODERS, Spec, bzimage, efi_zboot, elf_file, kernel_image, xz_unknown_filter, zstd_frame
 
 #: Generous CPU-time bound for one hostile input (they take well under a second on a laptop): a CPU-time
 #: algorithmic-regression guard, not a benchmark (process_time is not perturbed by other processes on the CPU).
@@ -253,3 +255,142 @@ def test_planning_a_million_symbols_can_be_cancelled():
     assert len(polls) == 41
     if os.environ.get("KERNEL_IMAGE_LOADER_PERF"):  # machine-dependent timing bound: opt-in only
         assert time.process_time() - started < SCALED_BOUND
+
+
+# --------------------------------------------------------------------------- work bounded by counting, not by a clock
+
+
+def _xz_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def xz_footer_flood(headers: int, records: int, footers: int) -> bytes:
+    """xz stream and block headers (a first filter liblzma does not know, so the external decoder path runs), an
+    index claiming ``records`` records over room for two thirds of them, and ``footers`` CRC-valid footers that
+    all point back at that index."""
+    stream = xz_unknown_filter(b"kernel " * 100)
+    unit = stream[:12 + (stream[12] + 1) * 4]  # the stream header and the first block header
+    blob = bytearray(unit * headers)
+    blob += bytes(-len(blob) % 4)
+    index = len(blob)
+    blob += b"\x00" + _xz_varint(records) + b"\x80\x00\x00" * (2 * records // 3)
+    blob += bytes(-len(blob) % 4)
+    flags = stream[6:8]
+    for _ in range(footers):
+        tail = ((len(blob) - index) // 4 - 1).to_bytes(4, "little") + flags
+        blob += zlib.crc32(tail).to_bytes(4, "little") + tail + b"YZ"
+    return bytes(blob)
+
+
+def test_forged_xz_footers_do_not_multiply_the_index_walk(monkeypatch):
+    calls = []
+    real = decompress._varint
+
+    def counted(reader, position):
+        calls.append(1)
+        return real(reader, position)
+
+    monkeypatch.setattr(decompress, "_varint", counted)
+    blob = xz_footer_flood(headers=2, records=16384, footers=128)
+    errors = []
+    found = scaled(lambda: list(candidates(blob, DECODERS, errors=errors)))
+    assert found and found[0].data == blob
+    # The index is found by walking the blocks, and only the footer right after it is read: a few varints per
+    # block header, never one index walk per forged footer (that would be about 5.6 million here).
+    assert len(calls) < 10_000
+    calls.clear()
+    with pytest.raises(ParseError):
+        decompress.xz_stream_size(blob, 0)
+    assert len(calls) < 1_000
+
+
+def counting_inflaters(monkeypatch):
+    """Patch zlib.decompressobj so that every byte an inflater consumes is counted."""
+    consumed = [0]
+    real = zlib.decompressobj
+
+    class Counting:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def decompress(self, data, max_length=0):
+            out = self.inner.decompress(data, max_length)
+            consumed[0] += len(data) - len(self.inner.unconsumed_tail)
+            return out
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    monkeypatch.setattr(decompress.zlib, "decompressobj", lambda *args: Counting(*args))
+    return consumed
+
+
+def test_gzip_headers_whose_file_name_never_ends_are_not_streams(monkeypatch):
+    consumed = counting_inflaters(monkeypatch)
+    decoy = b"\x1f\x8b\x08\x08" + b"\x01" * 6  # FNAME set, no NUL in sight
+    blob = decoy * 256 + b"A" * (4 << 20)
+    errors = []
+    found = scaled(lambda: list(candidates(blob, errors=errors)))
+    assert len(found) == 1 and decompress.sniff(blob, 0) is None
+    assert consumed[0] <= 2 * len(blob) + unwrap.TRIAL_INPUT  # was 256 times the whole buffer
+    assert consumed[0] == 0  # no trial runs at all: the header does not end within reach
+
+
+def test_trial_decodes_share_one_input_allowance(monkeypatch):
+    consumed = counting_inflaters(monkeypatch)
+    # 256 gzip headers chained by stored blocks that each copy the next header, then empty stored blocks: every
+    # hit is a gzip stream that reads on to the end of the buffer with almost no output.
+    unit = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff" + b"\x00\x0a\x00\xf5\xff"
+    blob = unit * 256 + b"\x00\x00\x00\xff\xff" * ((8 << 20) // 5)
+    errors = []
+    found = scaled(lambda: list(candidates(blob, errors=errors)))
+    assert len(found) == 1  # no trial ended in output or a stream end: nothing was decoded in full
+    assert consumed[0] <= 2 * len(blob) + unwrap.TRIAL_INPUT + decompress.METERED_CHUNK
+    assert any("allowed for this buffer" in e for e in errors)
+
+
+def test_num_syms_window_scans_are_charged_to_the_search_budget(monkeypatch):
+    image = kernel_image(Spec())
+    unit = image.data[image.tables["kallsyms_token_table"]:image.tables["kallsyms_token_index"] + 512]
+    unit += bytes(-len(unit) % 8)
+    blob = (b"\xff" * (140 << 10) + bytes(800) + unit) * 64
+    calls = []
+    real = kallsyms._names_for
+
+    def counted(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(kallsyms, "_names_for", counted)
+    monkeypatch.setattr(kallsyms, "MAX_WORK", 400_000)  # a tenth of the default: the same bound, sooner
+    with pytest.raises(ParseError, match="needs more work"):
+        scaled(find_kallsyms, blob)
+    per_scan = (kallsyms.GROUP_SPAN + 8) // 4 // kallsyms.WORDS_PER_UNIT
+    assert len(calls) <= 400_000 // per_scan + 1  # 64 tables would make 16,576 scans
+
+
+def test_marker_chains_shared_by_many_tables_are_read_once(monkeypatch):
+    image = kernel_image(Spec())
+    unit = image.data[image.tables["kallsyms_token_table"]:image.tables["kallsyms_token_index"] + 512]
+    unit += bytes(-len(unit) % 8)
+    runs = 512
+    chain = bytes(8) + struct.pack("<770I", *(512 * (k + 1) + 1 for k in range(770)))
+    blob = chain * runs + unit * 6
+    reads = [0]
+    real = ByteReader.uint
+
+    def counted(self, offset, width):
+        reads[0] += 1
+        return real(self, offset, width)
+
+    monkeypatch.setattr(ByteReader, "uint", counted)
+    with pytest.raises(ParseError):
+        scaled(find_kallsyms, blob)
+    # Every chain is read once (about 771 values each) for all six tables, not once per table (six times that).
+    assert reads[0] < 2 * runs * 771

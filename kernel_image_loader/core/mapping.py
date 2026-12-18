@@ -14,13 +14,20 @@ from .model import (Banner, ElfInfo, Kallsyms, KernelPayload, KsymEntry, LoadPla
 from .reader import ByteReader, Ticker, find_iter, poll
 
 __all__ = ["DEFAULT_BASES", "MAX_FILL", "MAX_REGIONS", "MAX_TOTAL_FILL", "PLATFORMS", "PLATFORM_FACTS",
-           "THUMB_SAMPLES", "detect_platform", "find_banner", "is_marker", "plan_load", "resolved_addresses",
-           "thumb_kernel"]
+           "RISCV_HEAD_MAX", "RISCV_PAGE", "THUMB_SAMPLES", "detect_platform", "find_banner", "is_marker",
+           "plan_load", "resolved_addresses", "thumb_kernel"]
 
 MAX_REGIONS = 64
 MAX_FILL = 256 << 20
 MAX_TOTAL_FILL = 512 << 20
 MAX_BANNER = 512
+#: A RISC-V Image starts at _start (its header); _text follows the head text at the next page boundary
+#: (arch/riscv/kernel/vmlinux.lds.S): the page size, and how far after _start _text is looked for.
+RISCV_PAGE = 0x1000
+RISCV_HEAD_MAX = 64 << 10
+#: Function entries sampled to check where _text is in a RISC-V Image, and the zero bytes the head ends with.
+HEAD_SAMPLES = 64
+HEAD_PADDING = 16
 #: Function entries whose first instruction word is looked at to tell an ARM kernel from a Thumb-2 one.
 THUMB_SAMPLES = 256
 #: Fewer sampled entries than this decide nothing; ARM-looking shares at or above ARM_SHARE mean ARM, at or below
@@ -163,12 +170,51 @@ def _elf_base(elf: ElfInfo, text: Optional[int], relative_base: Optional[int]) -
     return min(executable) if executable else min(s.vaddr for s in elf.segments)
 
 
+def _riscv_head(data: bytes, named: Dict[str, int], entries: Sequence[KsymEntry], text: int) -> Tuple[int, str]:
+    """The payload offset of ``_text`` in a RISC-V Image (payload offset 0 is ``_start``) and how it was found.
+
+    ``text`` is _text's table value; the other values are in the same frame.
+    In order: ``_start`` listed by kallsyms (exact); ``linux_banner`` listed
+    and the banner found in the image (exact, when it puts _text on a page
+    boundary within :data:`RISCV_HEAD_MAX`); else the first page boundary
+    that the head's zero padding ends at and where sampled function entries
+    land on instructions (``derived``: no RISC-V instruction is a zero
+    halfword); else one page (``assumed``).
+    """
+    start = named.get("_start")
+    if start is not None and 0 <= text - start <= RISCV_HEAD_MAX:
+        return text - start, "_start"
+    banner = named.get("linux_banner")
+    found = _banner(data) if banner is not None else None
+    if banner is not None and found is not None:
+        head = text - (banner - found[0])
+        if head % RISCV_PAGE == 0 and RISCV_PAGE <= head <= RISCV_HEAD_MAX:
+            return head, "linux_banner"
+    step = max(1, len(entries) // (4 * HEAD_SAMPLES))
+    sample = [entry.address for entry in entries[::step]
+              if entry.valid and entry.type in _TEXT_TYPES and entry.address >= text and not is_marker(entry.name)
+              and not entry.name.startswith(_SKIPPED_PREFIXES)][:HEAD_SAMPLES]
+    for head in range(RISCV_PAGE, min(RISCV_HEAD_MAX, len(data)) + 1, RISCV_PAGE):
+        if data[head - HEAD_PADDING:head].strip(b"\x00"):
+            continue  # the head text is padded with zero bytes up to _text's page
+        landed = [data[offset:offset + 2] for offset in (address - text + head for address in sample)
+                  if offset + 2 <= len(data)]
+        if landed and b"\x00\x00" not in landed:
+            return head, "derived"
+    return RISCV_PAGE, "assumed"
+
+
 def _base(payload: KernelPayload, kallsyms: Kallsyms, named: Dict[str, int], machine: Optional[str], bits: int,
           warnings: List[str]) -> Tuple[int, str, Optional[int]]:
-    """``(VA of payload offset 0 (ELF: of the kernel's text segment), how it was found, anchor of relative tables)``."""
+    """``(VA of payload offset 0 (ELF: of the kernel's text segment), how it was found, anchor of relative tables)``.
+
+    A RISC-V Image starts at ``_start``, a page or more before ``_text``
+    (:func:`_riscv_head`); the arm64 and other raw images start at ``_text``.
+    """
     layout = kallsyms.layout
     anchored = layout.address_mode in RELATIVE_MODES
     place = layout.address_mode == "place-relative"
+    riscv = payload.container == "riscv-image"
     offsets = _table_offsets(kallsyms)
     tables = [(name, named[name]) for name in TABLE_SYMBOLS if name in named and name in offsets]
     default = dict(DEFAULT_BASES).get((_normalize(machine, bits), bits))
@@ -208,6 +254,16 @@ def _base(payload: KernelPayload, kallsyms: Kallsyms, named: Dict[str, int], mac
             warnings.append("the kallsyms table symbols do not agree on the load address; kallsyms_token_table's "
                             "is used")
         return base, "table-symbol", None
+    if not anchored and riscv:
+        text = _first(named, ("_text", "_stext"))
+        if text is not None:
+            head, how = _riscv_head(payload.data, named, kallsyms.symbols, text)
+            if how == "assumed":
+                warnings.append(f"where _text is after the RISC-V Image head is not known; {head:#x} bytes after "
+                                "the start of the image is assumed")
+            return text - head, how, None
+        if "_start" in named:
+            return named["_start"], "_start", None
     if not anchored:
         text = _first(named, ("_text", "_head", "_stext", "_start"))
         if text is not None:
@@ -220,6 +276,11 @@ def _base(payload: KernelPayload, kallsyms: Kallsyms, named: Dict[str, int], mac
                         "image confirms it")
     if anchored:
         text = _first(named, ("_text", "_head", "_stext")) or 0
+        if riscv:  # the usual address (KERNEL_LINK_ADDR) is _start's, payload offset 0
+            if place:  # the values are payload offsets
+                return default, "assumed", default
+            head, _how = _riscv_head(payload.data, named, kallsyms.symbols, text)
+            return default, "assumed", default + head - text
         if place:  # the values are payload offsets: offset 0 goes where _text's offset puts _text at the default
             return default - text, "assumed", default - text
         return default, "assumed", default - text
@@ -415,9 +476,10 @@ def _plan_symbols(entries: Sequence[KsymEntry], addresses: Sequence[int], covera
 # --------------------------------------------------------------------------- banner and tables
 
 
-def find_banner(data: bytes, offset: Optional[int] = None, *,
-                should_cancel: ShouldCancel = None) -> Optional[Tuple[int, str, str]]:
-    """``(offset, text, version)`` of the ``Linux version`` banner (at ``offset`` if given, else the first one)."""
+def _banner(data: bytes, offset: Optional[int] = None, *,
+            should_cancel: ShouldCancel = None) -> Optional[Tuple[int, str, str, int]]:
+    """``(offset, text, version, size)`` of the banner; ``size`` counts the bytes up to and with the NUL that ends
+    it, or is 0 when no NUL ends the printable text within :data:`MAX_BANNER` bytes."""
     reader = ByteReader(data)
     if offset is None:
         offset = next(iter(find_iter(data, b"Linux version ", limit=1, should_cancel=should_cancel)), None)
@@ -427,15 +489,24 @@ def find_banner(data: bytes, offset: Optional[int] = None, *,
         return None
     chunk = bytes(reader.view[offset:offset + MAX_BANNER])
     stop = len(chunk)
+    size = 0
     for number, byte in enumerate(chunk):
         if byte == 0 or not (0x20 <= byte < 0x7F or byte in (0x09, 0x0A)):
             stop = number
+            size = number + 1 if byte == 0 else 0
             break
     text = chunk[:stop].decode("ascii").rstrip("\n")
     match = _VERSION.match(chunk[:stop])
     if match is None:
         return None
-    return offset, text, match.group(1).decode("ascii")
+    return offset, text, match.group(1).decode("ascii"), size
+
+
+def find_banner(data: bytes, offset: Optional[int] = None, *,
+                should_cancel: ShouldCancel = None) -> Optional[Tuple[int, str, str]]:
+    """``(offset, text, version)`` of the ``Linux version`` banner (at ``offset`` if given, else the first one)."""
+    found = _banner(data, offset, should_cancel=should_cancel)
+    return found[:3] if found is not None else None
 
 
 def _tables(kallsyms: Kallsyms, to_va, present: frozenset) -> List[TableLabel]:
@@ -570,11 +641,11 @@ def plan_load(payload: KernelPayload, kallsyms: Kallsyms, *, platform_override: 
         else named.get("linux_banner")
     found = None
     if banner_va is not None and to_offset(banner_va) is not None:
-        found = find_banner(payload.data, to_offset(banner_va))
+        found = _banner(payload.data, to_offset(banner_va))
     if found is None:
-        found = find_banner(payload.data, should_cancel=should_cancel)
+        found = _banner(payload.data, should_cancel=should_cancel)
     if found is not None:
-        banner = Banner(found[0], to_va(found[0]), found[1], found[2])
+        banner = Banner(found[0], to_va(found[0]), found[1], found[2], found[3])
     probes = []
     for offset in (layout.token_table, layout.names, banner.offset if banner else None):
         address = to_va(offset) if offset is not None else None

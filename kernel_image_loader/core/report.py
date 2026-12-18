@@ -89,8 +89,10 @@ def type_counts(analysis: Analysis) -> List[Tuple[str, int]]:
 
 def _base_text(plan: LoadPlan) -> str:
     return {"elf": "from the ELF program headers", "table-symbol": "from a kallsyms table symbol, exact",
-            "_text": "from _text at the start of the image", "assumed": "assumed"}.get(plan.base_source,
-                                                                                       plan.base_source)
+            "_text": "from _text at the start of the image", "_start": "from _start at the start of the image",
+            "linux_banner": "from linux_banner and the banner's place in the image, exact",
+            "derived": "derived from where the functions start in the image",
+            "assumed": "assumed"}.get(plan.base_source, plan.base_source)
 
 
 def _layers(analysis: Analysis) -> List[str]:

@@ -12,7 +12,7 @@ from kernel_image_loader.core.pipeline import AnalyzeOptions, analyze
 from kernel_image_loader.core.report import COMMENT_PREFIX
 
 from bnviews import elf_view, mapped_view, pe_view, raw_view
-from kernelfixtures import Spec, bzimage, compress, elf_kernel, kernel_image, zstd_decode
+from kernelfixtures import BANNER, Spec, bzimage, compress, elf_kernel, kernel_image, zstd_decode
 
 
 def analysis_for(view, override=None):
@@ -457,3 +457,17 @@ def test_regions_outside_the_address_space_are_refused():
     summary = adapter.apply_analysis(view, dataclasses.replace(analysis, plan=plan))
     assert summary.errors >= 1 and summary.regions_added == len(plan.regions) - 1
     assert any("outside the address space" in t for _l, t, _g in bn.LOG)
+
+
+def test_linux_banner_is_typed_with_its_newline_and_nul():
+    image = kernel_image(Spec(header="arm64"))
+    view = mapped_view(image.data, platform="linux-aarch64")
+    analysis = analysis_for(view)
+    adapter.apply_analysis(view, analysis)
+    typed = view.get_data_var_at(image.base + 0x5000).type
+    assert typed.count == len(BANNER) + 1 and typed.count == analysis.plan.banner.size  # the NUL is inside
+    unended = dataclasses.replace(analysis, plan=dataclasses.replace(
+        analysis.plan, banner=dataclasses.replace(analysis.plan.banner, size=0)))
+    other = mapped_view(image.data, platform="linux-aarch64")
+    adapter.apply_analysis(other, unended)
+    assert other.get_data_var_at(image.base + 0x5000).type.count == len(analysis.plan.banner.text) + 1

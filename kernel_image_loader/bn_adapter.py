@@ -555,7 +555,9 @@ class _Writer:
     def types(self) -> None:
         banner = self.plan.banner
         if banner is not None and banner.address is not None and self.mapped(banner.address):
-            self.data_var(banner.address, bn.Type.array(bn.Type.char(), len(banner.text) + 1), "linux_banner")
+            # The whole C string: text, newline and NUL (the text alone when no NUL ended it within reach).
+            size = banner.size or len(banner.text) + 1
+            self.data_var(banner.address, bn.Type.array(bn.Type.char(), size), "linux_banner")
         for label in self.plan.table_labels:
             self.check()
             if self.mapped(label.address):

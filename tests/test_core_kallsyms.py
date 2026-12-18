@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import itertools
+import random
 import struct
+import weakref
 
 import pytest
 
@@ -291,3 +293,110 @@ def test_names_first_absolute_percpu_of_6_4_to_6_14():
     assert (result.layout.address_mode, result.layout.order) == ("relative-percpu", "names-first")
     percpu = [e for e in result.symbols if e.name.startswith("percpu_")]
     assert len(percpu) == 6 and {e.type for e in percpu} == {"A"} and percpu[0].address == 0
+
+
+def test_only_the_largest_decoded_table_is_kept(monkeypatch):
+    small = kernel_image(Spec(filler=False, functions=40))
+    large = kernel_image(Spec())
+    data = small.data + bytes(64) + large.data + bytes(64) + large.data + bytes(64) + small.data
+    starts = [small.tables["kallsyms_token_table"]]
+    starts.append(len(small.data) + 64 + large.tables["kallsyms_token_table"])
+    starts.append(starts[1] + len(large.data) + 64)
+    starts.append(len(small.data) + 2 * len(large.data) + 192 + small.tables["kallsyms_token_table"])
+
+    class Tracked(ks.Kallsyms):  # without __slots__: can be referenced weakly
+        pass
+
+    refs = []
+    alive = []
+    real = ks._from_table
+
+    def tracked(*args, **kwargs):
+        alive.append(sum(ref() is not None for ref in refs))  # decoded tables still held when the next is decoded
+        result = real(*args, **kwargs)
+        copy = Tracked(result.layout, result.symbols, result.out_of_order, result.invalid_names, result.warnings)
+        refs.append(weakref.ref(copy))
+        return copy
+
+    monkeypatch.setattr(ks, "_from_table", tracked)
+    result = find_kallsyms(data)
+    assert len(alive) == 4 and max(alive) <= 1  # the old code kept every decoded table
+    assert result.layout.token_table == starts[1] and result.layout.count == len(large.symbols)
+    assert result.warnings[-1] == (f"other kallsyms tables were found ({len(small.symbols)} at {starts[0]:#x}, "
+                                   f"{len(large.symbols)} at {starts[2]:#x}, {len(small.symbols)} at "
+                                   f"{starts[3]:#x}); the largest is used")
+
+
+def test_name_decoding_and_address_reading_are_charged_before_they_run(monkeypatch):
+    image = kernel_image(Spec())
+    events = []
+    spend = ks.WorkBudget.spend
+    monkeypatch.setattr(ks.WorkBudget, "spend", lambda self, units=1: (events.append(units), spend(self, units))[1])
+    for name in ("_validate_names", "decode_names", "_address_candidates"):
+        real = getattr(ks, name)
+        monkeypatch.setattr(ks, name, lambda *args, _real=real, _name=name, **kwargs: (
+            events.append(_name), _real(*args, **kwargs))[1])
+    result = find_kallsyms(image.data)
+    count = result.layout.count
+    for step in ("decode_names", "_address_candidates"):
+        before = events[:events.index(step)]
+        since = before[len(before) - before[::-1].index("_validate_names" if step == "decode_names"
+                                                        else "decode_names"):]
+        assert sum(units for units in since if isinstance(units, int)) >= count // 8, step
+
+
+def test_7_0_place_relative_pointer_size_comes_from_hints_not_alignment():
+    # A 64-bit kernel whose 7.0 tables are only 4-byte aligned: byte for byte the same as a 32-bit one.
+    image = kernel_image(Spec(layout="place-relative", ptr=4, base=0xFFFFFFFF80000000, table_symbols=False))
+    assert find_kallsyms(image.data, machine_hint="riscv").layout.pointer_size == 8
+    assert find_kallsyms(image.data, machine_hint="riscv", pointer_size_hint=4).layout.pointer_size == 4
+    assert find_kallsyms(image.data, machine_hint="mips").layout.pointer_size == 4  # relocatable 32-bit kernels
+    assert find_kallsyms(image.data).layout.pointer_size == 4  # nothing known: the table alignment breaks the tie
+    eight = kernel_image(Spec(layout="place-relative", table_symbols=False))
+    assert find_kallsyms(eight.data, machine_hint="riscv").layout.pointer_size == 8
+    assert find_kallsyms(eight.data, pointer_size_hint=4).layout.pointer_size == 4
+
+
+@pytest.mark.parametrize("big", [False, True])
+@pytest.mark.parametrize("table_symbols", [False, True])
+@pytest.mark.parametrize("base", [0x40008000, 0xC0008000])
+def test_7_0_absolute_offsets_of_32_bit_kernels(base, table_symbols, big):
+    image = kernel_image(Spec(layout="abs-offsets", ptr=4, base=base, big=big, table_symbols=table_symbols))
+    result = find_kallsyms(image.data)
+    layout = result.layout
+    assert (layout.address_mode, layout.pointer_size, layout.order) == ("offsets-absolute", 4, "names-first")
+    assert layout.addresses == image.tables["kallsyms_offsets"] and layout.relative_base_offset is None
+    assert layout.seqs == image.tables["kallsyms_seqs_of_names"] and not result.warnings
+    assert triples(result) == sorted(image.symbols)  # the exact addresses, not offsets from an unknown base
+    assert "offsets-absolute addresses" in layout.describe()
+
+
+def test_offsets_from_the_first_symbol_stay_anchored():
+    image = kernel_image(Spec(layout="anchored", ptr=4, table_symbols=False))
+    result = find_kallsyms(image.data)
+    assert result.layout.address_mode == "offsets-anchored" and result.symbols[0].address == 0
+
+
+def test_words_in_range_matches_a_plain_scan():
+    rng = random.Random(4)
+    for big in (False, True):
+        values = [rng.choice((0, 1, 255, 256, 257, 511, 512, 700, 0xFFFFFFFF, rng.randrange(1 << 32)))
+                  for _ in range(3000)]
+        raw = struct.pack((">" if big else "<") + f"{len(values)}I", *values) + b"\x01\x02"
+        for low, high in ((1, 256), (257, 512), (300, 300), (0, 0)):
+            assert ks._words_in_range(raw, low, high, big) == [i for i, v in enumerate(values) if low <= v <= high]
+    assert ks._words_in_range(b"\x01\x00", 1, 1, False) == [] and ks._words_in_range(raw, 5, 4, False) == []
+    assert ks._words_in_range(raw, 0, 1 << 32, False) == []
+
+
+def test_marker_chains_read_to_the_end_of_the_data():
+    chain = struct.pack("<6I", 0, 600, 1200, 1800, 2400, 3000)
+    budget = ks.WorkBudget(1000, "test")
+    chains = {}
+    assert ks._chain_length(ks.ByteReader(chain), 0, 4, chains, budget) == 6 and not chains  # short: not kept
+    size = ks.CACHED_CHAIN + 4
+    long_chain = struct.pack(f"<{size}I", *(600 * k for k in range(size)))  # it runs to the end of the data
+    assert ks._chain_length(ks.ByteReader(long_chain), 0, 4, chains, budget) == size
+    assert chains == {(0, 4, False): size}
+    assert ks._chain_length(ks.ByteReader(b""), 0, 4, chains, budget) == size  # remembered, not read again
+    assert budget.left == 1000 - 6 - size  # every marker read was charged, the remembered one not again

@@ -19,12 +19,16 @@ assuming only adjacencies seen in every version:
 4. The address table is either after the token index (6.4 and later) or
    before ``kallsyms_num_syms``; its encoding (absolute, base-relative,
    base-relative with absolute per-CPU values, or, from 7.0, offsets relative
-   to their own place in ``kallsyms_offsets`` with no relative base) is
+   to their own place in ``kallsyms_offsets`` with no relative base, or the
+   absolute 32-bit addresses of a 32-bit kernel that is not relocatable) is
    chosen by which reading is sorted, cross-checked with the tables' own
-   symbols when the kernel lists them.
+   symbols when the kernel lists them.  From 7.0 every table is only 4-byte
+   aligned, so there the pointer size comes from the hints, not from the
+   alignment.
 
-All searches of one call share a :class:`~.reader.WorkBudget`, so input
-crafted to make them slow ends with :class:`~.errors.LimitError`.
+All searches and decodes of one call share a :class:`~.reader.WorkBudget`
+(window scans, marker chains and name decoding are charged by the work they
+do), so input crafted to make them slow ends with :class:`~.errors.LimitError`.
 """
 
 from __future__ import annotations
@@ -37,8 +41,9 @@ from .errors import LimitError, ParseError
 from .model import Kallsyms, KallsymsLayout, KsymEntry
 from .reader import DEFAULT_WINDOW, ByteReader, Ticker, WorkBudget, find_iter, int_array, poll
 
-__all__ = ["ADDRESS_MODES", "DIGIT_ANCHOR", "LETTER_ANCHOR", "MAX_SYMBOLS", "MAX_TABLES", "MAX_WORK", "RELATIVE_MODES",
-           "TABLE_SYMBOLS", "TokenTable", "decode_names", "find_kallsyms", "find_token_tables", "token_table_at"]
+__all__ = ["ADDRESS_MODES", "DIGIT_ANCHOR", "LETTER_ANCHOR", "MAX_SYMBOLS", "MAX_TABLES", "MAX_WORK",
+           "PLACE_RELATIVE_64", "RELATIVE_MODES", "TABLE_SYMBOLS", "TokenTable", "decode_names", "find_kallsyms",
+           "find_token_tables", "token_table_at"]
 
 MAX_SYMBOLS = 1 << 22
 MAX_TOKEN = 255
@@ -66,11 +71,19 @@ MAX_SEQS_RUNS = 4096
 MAX_TABLES = 64
 #: Work units (about a microsecond each) one find_kallsyms call may spend on its searches.
 MAX_WORK = 4_000_000
+#: Words of a kallsyms_num_syms search window scanned per work unit (the scan runs at C level).
+WORDS_PER_UNIT = 64
+#: 6.2/6.3 marker chains at least this long are read once per search and remembered for the other token tables.
+CACHED_CHAIN = 64
 #: How the address table is encoded.  The relative modes give offsets that need an anchor to become addresses:
 #: offsets-anchored values are relative to an unknown base, place-relative values (7.0 and later, recovered as
-#: ``offset of kallsyms_offsets + 4 * index + value``) are payload offsets.
-ADDRESS_MODES = ("absolute", "relative", "relative-percpu", "offsets-anchored", "place-relative")
+#: ``offset of kallsyms_offsets + 4 * index + value``) are payload offsets.  offsets-absolute is the 7.0 form of a
+#: 32-bit kernel that is not relocatable: kallsyms_offsets holds the absolute 32-bit addresses.
+ADDRESS_MODES = ("absolute", "relative", "relative-percpu", "offsets-anchored", "place-relative", "offsets-absolute")
 RELATIVE_MODES = ("offsets-anchored", "place-relative")
+#: Machines whose kernels with place-relative tables are, without other evidence, taken to be 64-bit (place-relative
+#: tables are emitted for every 64-bit kernel and for relocatable 32-bit ones, which are rare on these).
+PLACE_RELATIVE_64 = ("riscv", "aarch64", "x86_64", "ppc64")
 
 DIGIT_ANCHOR = b"0\x001\x002\x003\x004\x005\x006\x007\x008\x009\x00"
 LETTER_ANCHOR = b"".join(bytes((letter, 0)) for letter in range(0x61, 0x7B))
@@ -300,30 +313,55 @@ def _seqs_starts(data: bytes, low: int, table: int, width: int, should_cancel: S
             yield from reversed(near)
 
 
+def _chain_length(reader: ByteReader, start: int, width: int, chains: Dict[Tuple[int, int, bool], int],
+                  budget: WorkBudget) -> int:
+    """How many markers (the 0 at ``start`` included) climb by plausible group sizes from ``start``.
+
+    Read up to the end of the data, not to one token table, so the length is
+    the same for every table of the search: a chain of at least
+    :data:`CACHED_CHAIN` markers is remembered in ``chains`` and read once
+    however many tables share it.  Every marker read is charged to ``budget``.
+    """
+    key = (start, width, reader.big_endian)
+    known = chains.get(key)
+    if known is not None:
+        return known
+    limit = MAX_SYMBOLS // 256 + 1
+    previous = 0
+    length = 1
+    position = start + width
+    size = reader.size
+    while position + width <= size and length <= limit:
+        value = reader.uint(position, width)
+        if not MIN_GROUP <= value - previous <= MAX_GROUP:
+            break
+        previous = value
+        length += 1
+        position += width
+    budget.spend(length)
+    if length >= CACHED_CHAIN:
+        chains[key] = length
+    return length
+
+
 def _seqs_markers(reader: ByteReader, data: bytes, table: int, should_cancel: ShouldCancel,
-                  budget: WorkBudget) -> Iterator[_Markers]:
+                  budget: WorkBudget, chains: Optional[Dict[Tuple[int, int, bool], int]] = None) -> Iterator[_Markers]:
     """6.2/6.3: markers followed by ``kallsyms_seqs_of_names`` (3 bytes per name) before the token table.
 
     Candidates come nearest the table first; at most :data:`MAX_SEQS_RUNS`
     zero runs per marker width are looked at and :data:`MAX_SEQS_CANDIDATES`
-    candidates are yielded.
+    candidates are yielded.  ``chains`` carries the marker chains already
+    read (:func:`_chain_length`) from one table of a search to the next.
     """
+    chains = {} if chains is None else chains
     low = max(0, table - SEQS_WINDOW)
-    limit = MAX_SYMBOLS // 256 + 1
     found = 0
     for width in (4, 8):
         for start in _seqs_starts(data, low, table, width, should_cancel, budget):
             budget.spend(3)
-            values = [0]
-            position = start + width
-            while position + width <= table and len(values) <= limit:
-                value = reader.uint(position, width)
-                if not MIN_GROUP <= value - values[-1] <= MAX_GROUP:
-                    break
-                values.append(value)
-                position += width
-            budget.spend(len(values) // 64)
-            for count in range(len(values), max(0, len(values) - 3), -1):
+            # The markers that end before the table: the chain read to the end of the data, cut at the table.
+            length = min(_chain_length(reader, start, width, chains, budget), max(1, (table - start) // width))
+            for count in range(length, max(0, length - 3), -1):
                 end = start + count * width
                 for align in (4, 8):
                     seqs = end + (table - end) % align
@@ -331,7 +369,8 @@ def _seqs_markers(reader: ByteReader, data: bytes, table: int, should_cancel: Sh
                     low_n = max(256 * (count - 1) + 1, (room - align + 1 + 2) // 3)
                     high_n = min(256 * count, room // 3)
                     if room > 0 and low_n <= high_n:
-                        yield _Markers(start, width, tuple(values[:count]), seqs)
+                        values = tuple(int_array(reader, start, count, width, reader.big_endian))
+                        yield _Markers(start, width, values, seqs)
                         found += 1
                         if found >= MAX_SEQS_CANDIDATES:
                             return
@@ -387,6 +426,46 @@ def _validate_names(data: bytes, start: int, count: int, markers: Sequence[int],
     return (position, big) if position <= limit else None
 
 
+def _lane_mask(lane: bytes, first: int, last: int) -> int:
+    """An integer whose byte ``i`` is 1 where ``first <= lane[i] <= last``, else 0 (one C-level translate)."""
+    table = bytes(first) + b"\x01" * (last - first + 1) + bytes(255 - last)
+    return int.from_bytes(lane.translate(table), "little")
+
+
+def _words_in_range(raw: bytes, low: int, high: int, big_endian: bool) -> List[int]:
+    """Indexes of the 32-bit words of ``raw`` whose value lies in ``[low, high]``, ascending.
+
+    No Python loop runs over the words: the four byte lanes are cut out with
+    strided slices, each lane is mapped to a 0/1 mask with one ``translate``,
+    and the masks are combined as big integers.  ``high - low`` below 256
+    (one marker group of names) needs at most two passes.
+    """
+    count = len(raw) // 4
+    if not count or low > high or low < 0 or high >> 32:
+        return []
+    lanes = [raw[lane:4 * count:4] for lane in range(4)]
+    if big_endian:
+        lanes.reverse()  # lanes[0] holds the least significant byte of every word
+    found = 0
+    for prefix in range(low >> 8, (high >> 8) + 1):  # the value without its low byte
+        mask = _lane_mask(lanes[0], max(low, prefix << 8) & 0xFF, min(high, prefix << 8 | 0xFF) & 0xFF)
+        for lane in (1, 2, 3):
+            if not mask:
+                break
+            byte = (prefix >> (8 * (lane - 1))) & 0xFF
+            mask &= _lane_mask(lanes[lane], byte, byte)
+        found |= mask
+    if not found:
+        return []
+    flags = found.to_bytes(count, "little")
+    hits = []
+    position = flags.find(1)
+    while position >= 0:
+        hits.append(position)
+        position = flags.find(1, position + 1)
+    return hits
+
+
 def _names_for(reader: ByteReader, data: bytes, markers: _Markers, table: int, should_cancel: ShouldCancel,
                budget: WorkBudget) -> Optional[_Names]:
     count_k = len(markers.values)
@@ -404,16 +483,18 @@ def _names_for(reader: ByteReader, data: bytes, markers: _Markers, table: int, s
     high_q = high_s - 4
     if high_q < low_q:
         return None
-    words = int_array(reader, low_q, (high_q - low_q) // 4 + 1, 4, reader.big_endian)
+    words = (high_q - low_q) // 4 + 1
+    reader.check(low_q, 4 * words)
+    budget.spend(1 + words // WORDS_PER_UNIT)  # the window scan, before it runs
+    raw = bytes(reader.view[low_q:low_q + 4 * words])
     checked_candidates = 0
-    for index, count in enumerate(words):
-        if not low_n <= count <= high_n:
-            continue
+    for index in _words_in_range(raw, low_n, high_n, reader.big_endian):
         checked_candidates += 1
         if checked_candidates > MAX_COUNT_CANDIDATES:
             return None
         poll(should_cancel)
         q = low_q + 4 * index
+        count = reader.u32(q)
         for start in (q + 4, q + 8):
             if not low_s <= start <= high_s:
                 continue
@@ -517,7 +598,8 @@ def _seqs_at(data: bytes, position: int, count: int) -> bool:
 
 def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, names: _Names,
                         entries: Sequence[Tuple[str, str, bool]], pointer_hint: Optional[int],
-                        markers: _Markers, should_cancel: ShouldCancel) -> List[_Addresses]:
+                        markers: _Markers, should_cancel: ShouldCancel,
+                        machine_hint: Optional[str] = None) -> List[_Addresses]:
     count = names.count
     big = table.big_endian
     index_end = table.index + 512
@@ -534,7 +616,9 @@ def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, name
 
     def consider(mode: str, ptr: int, position: int, rb_offset: Optional[int], rb: Optional[int], order: str,
                  values: List[int], field: Optional[int] = None, plausible: int = 1,
-                 seqs: Optional[int] = None) -> None:
+                 seqs: Optional[int] = None, flat: bool = False) -> None:
+        """Score one reading.  ``flat`` marks the 7.0 layouts (no relative base, kallsyms_seqs_of_names right after
+        kallsyms_offsets), whose labels are only 4-byte aligned whatever the pointer size."""
         poll(should_cancel)
         if not values or not _roughly_sorted(values):
             return
@@ -543,28 +627,38 @@ def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, name
             return
         if any(value < 0 or value >> (8 * ptr) for value in (values[0], values[-1], min(values), max(values))):
             return
+        if seqs is None and order == "names-first":
+            width = 4 if mode != "absolute" else ptr
+            after = (rb_offset + ptr) if rb_offset is not None else position + width * count
+            seqs = _seqs_after(after, ptr)
+        if mode == "absolute" and ptr == 4 and order == "names-first" and seqs is not None:
+            # 7.0, a 32-bit kernel that is not relocatable: kallsyms_offsets holds the absolute addresses (u32).
+            mode, flat = "offsets-absolute", True
         offsets = dict(fixed)
         if field is not None:
             offsets["kallsyms_num_syms"] = field
         offsets["kallsyms_addresses" if mode == "absolute" else "kallsyms_offsets"] = position
         if rb_offset is not None:
             offsets["kallsyms_relative_base"] = rb_offset
-        if seqs is None and order == "names-first":
-            width = 4 if mode != "absolute" else ptr
-            after = (rb_offset + ptr) if rb_offset is not None else position + width * count
-            seqs = _seqs_after(after, ptr)
         if seqs is not None:
             offsets["kallsyms_seqs_of_names"] = seqs
         pairs = {known[name]: offset for name, offset in offsets.items() if name in known}
         matches, mismatches = _crosscheck(values, pairs)
         if mismatches and not matches:
             return
-        if mode == "absolute":
+        if mode in ("absolute", "offsets-absolute"):
             plausible = int(values[0] != 0 or order == "addresses-first")
-        aligned = int(all((offset - table.start) % ptr == 0 for name, offset in offsets.items()
-                          if name not in ("kallsyms_num_syms", "kallsyms_seqs_of_names", "kallsyms_token_index")))
-        score = (matches - 3 * mismatches, int(pointer_hint == ptr), aligned, plausible,
-                 int(seqs is not None or markers.seqs is not None), int(rb is not None and rb & 0xFFF == 0), -disorder)
+
+        def aligned_to(alignment: int) -> int:
+            return int(all((offset - table.start) % alignment == 0 for name, offset in offsets.items()
+                           if name not in ("kallsyms_num_syms", "kallsyms_seqs_of_names", "kallsyms_token_index")))
+
+        natural = aligned_to(ptr)
+        # 7.0 aligns every label to 4 bytes: there, alignment says nothing about the pointer size, and the
+        # pointer-sized reading only wins a tie that nothing else decides (the last element of the score).
+        score = (matches - 3 * mismatches, int(pointer_hint == ptr), aligned_to(4) if flat else natural, plausible,
+                 int(seqs is not None or markers.seqs is not None), int(rb is not None and rb & 0xFFF == 0), -disorder,
+                 natural)
         candidates.append(_Addresses(mode, ptr, position, rb_offset, rb, order, tuple(values), disorder, score, seqs,
                                      field if field is not None else names.num_syms[0][0]))
 
@@ -582,11 +676,16 @@ def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, name
         negative = min(offsets) < 0
         adjacent = _seqs_after(position + 4 * count, ptr) if order == "names-first" else None
         if adjacent is not None:  # kallsyms_seqs_of_names right after the offsets: there is no relative base
-            if not negative:
-                consider("offsets-anchored", ptr, position, None, None, order, list(offsets), field, 1, adjacent)
+            if not negative:  # offsets from the first symbol (a first value of 0), else the absolute form above
+                consider("offsets-anchored", ptr, position, None, None, order, list(offsets), field,
+                         int(offsets[0] == 0), adjacent, True)
             else:  # 7.0 and later: each value is relative to its own place in kallsyms_offsets
+                # Emitted for every 64-bit kernel and for relocatable 32-bit ones: on a machine whose Linux is
+                # nearly always 64-bit, the 64-bit reading is the likelier one when no pointer-size hint decides.
+                likely = int(ptr == 8) if machine_hint in PLACE_RELATIVE_64 else 1
                 consider("place-relative", ptr, position, None, None, order,
-                         [position + 4 * number + value for number, value in enumerate(offsets)], field, 1, adjacent)
+                         [position + 4 * number + value for number, value in enumerate(offsets)], field, likely,
+                         adjacent, True)
             return
         rb = reader.uint(rb_offset, ptr) if rb_offset is not None and reader.contains(rb_offset, ptr) else None
         top = 1 << (8 * ptr)
@@ -630,7 +729,8 @@ def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, name
 
 
 def _from_table(data: bytes, table: TokenTable, pointer_hint: Optional[int], should_cancel: ShouldCancel,
-                budget: WorkBudget) -> Kallsyms:
+                budget: WorkBudget, machine_hint: Optional[str] = None,
+                chains: Optional[Dict[Tuple[int, int, bool], int]] = None) -> Kallsyms:
     reader = ByteReader(data, table.big_endian)
     found: Optional[Tuple[_Markers, _Names]] = None
     attempts: List[_Markers] = []
@@ -644,7 +744,7 @@ def _from_table(data: bytes, table: TokenTable, pointer_hint: Optional[int], sho
             found = (markers, names)
             break
     if found is None:
-        for markers in _seqs_markers(reader, data, table.start, should_cancel, budget):
+        for markers in _seqs_markers(reader, data, table.start, should_cancel, budget, chains):
             names = _names_for(reader, data, markers, table.start, should_cancel, budget)
             if names is None or markers.seqs is None:
                 continue
@@ -657,8 +757,11 @@ def _from_table(data: bytes, table: TokenTable, pointer_hint: Optional[int], sho
     if found is None:
         raise ParseError("token table found, but no kallsyms names and markers in front of it", table.start)
     markers, names = found
+    budget.spend(1 + names.count // 8)  # decoding every name, charged before it runs
     entries, invalid = decode_names(data, names.start, names.count, table.tokens, should_cancel)
-    candidates = _address_candidates(reader, data, table, names, entries, pointer_hint, markers, should_cancel)
+    budget.spend(1 + names.count // 8)  # reading and sorting the address table candidates
+    candidates = _address_candidates(reader, data, table, names, entries, pointer_hint, markers, should_cancel,
+                                     machine_hint)
     if not candidates:
         raise ParseError("kallsyms names found, but no sorted address table", names.start)
     best = max(candidates, key=lambda c: c.score)
@@ -682,15 +785,19 @@ def _from_table(data: bytes, table: TokenTable, pointer_hint: Optional[int], sho
 
 
 def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_endian_hint: Optional[bool] = None,
-                  should_cancel: ShouldCancel = None, progress: Progress = None) -> Kallsyms:
+                  machine_hint: Optional[str] = None, should_cancel: ShouldCancel = None,
+                  progress: Progress = None) -> Kallsyms:
     """Find and decode the kallsyms tables of the kernel in ``data``.
 
     Raises :class:`ParseError` ("no kallsyms table") when there is none.  When
     several complete tables are found (an embedded second kernel), the one
-    with the most symbols is returned with a warning.  At most
-    :data:`MAX_TABLES` tables are decoded, and all searches share a budget of
-    :data:`MAX_WORK` units (:class:`LimitError` when input makes them run
-    longer).
+    with the most symbols is returned with a warning; only that one is kept
+    while the others are decoded.  At most :data:`MAX_TABLES` tables are
+    decoded, and all searches and decodes share a budget of :data:`MAX_WORK`
+    units (:class:`LimitError` when input makes them run longer).
+    ``machine_hint`` (the architecture a header names) only breaks a tie
+    that the tables cannot decide: the pointer size of 7.0 place-relative
+    tables (:data:`PLACE_RELATIVE_64`).
     """
     if not isinstance(data, bytes):
         data = bytes(data)
@@ -702,7 +809,10 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
     tables = find_token_tables(data, should_cancel=should_cancel, budget=budget)
     if big_endian_hint is not None:
         tables.sort(key=lambda t: t.big_endian != big_endian_hint)
-    results: List[Kallsyms] = []
+    best: Optional[Kallsyms] = None
+    best_number = -1
+    decoded: List[Tuple[int, int]] = []  # (count, token table) of every table decoded, for the warning
+    chains: Dict[Tuple[int, int, bool], int] = {}
     reasons: List[str] = []
     if len(tables) > MAX_TABLES:
         reasons.append(f"{len(tables)} token tables were found; only the first {MAX_TABLES} are decoded")
@@ -712,18 +822,23 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
         if progress is not None:
             progress(f"Decoding kallsyms at {table.start:#x}")
         try:
-            results.append(_from_table(data, table, pointer_size_hint, should_cancel, budget))
+            result = _from_table(data, table, pointer_size_hint, should_cancel, budget, machine_hint, chains)
         except LimitError as exc:
             reasons.append(str(exc))
             break
         except ParseError as exc:
             reasons.append(str(exc))
-    if not results:
+            continue
+        decoded.append((result.layout.count, result.layout.token_table))
+        if best is None or result.layout.count > best.layout.count:
+            best, best_number = result, len(decoded) - 1
+        del result  # a smaller table is dropped at once: only the largest stays in memory
+    if best is None:
         detail = f" ({'; '.join(reasons[:3])})" if reasons else ""
         raise ParseError(f"no kallsyms table{detail}")
-    best = max(results, key=lambda k: k.layout.count)
-    if len(results) > 1:
-        others = ", ".join(f"{k.layout.count} at {k.layout.token_table:#x}" for k in results if k is not best)
+    if len(decoded) > 1:
+        others = ", ".join(f"{count} at {start:#x}" for number, (count, start) in enumerate(decoded)
+                           if number != best_number)
         best = Kallsyms(best.layout, best.symbols, best.out_of_order, best.invalid_names,
                         best.warnings + (f"other kallsyms tables were found ({others}); the largest is used",))
     return best

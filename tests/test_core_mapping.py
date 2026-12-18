@@ -13,7 +13,7 @@ from kernel_image_loader.core.mapping import (detect_platform, find_banner, is_m
                                               resolved_addresses)
 from kernel_image_loader.core.model import ArchHint, ElfSegment, KernelPayload, Layer, ViewFacts
 
-from kernelfixtures import BANNER, Spec, elf_file, elf_kernel, kernel_image
+from kernelfixtures import ARM_ENTRY, BANNER, Spec, elf_file, elf_kernel, kernel_image, riscv_image
 
 
 def raw_payload(spec: Spec, arch: ArchHint = ArchHint()):
@@ -403,3 +403,98 @@ def test_elf_segments_without_bytes_or_memory_are_not_regions():
                                                     for n in range(1, 4)) + info.segments)
     plan = plan_load(dataclasses.replace(payload, elf=full), kallsyms)
     assert all(r.end > r.start for r in plan.regions)  # the third fill-only segment finds the fill used up
+
+
+# --------------------------------------------------------------------------- RISC-V Image head, banner size
+
+RISCV_TEXT = 0xFFFFFFFF80001000
+
+
+def riscv_payload(spec: Spec, head: int = 0x1000, data: bytes = b""):
+    image_bytes, image = riscv_image(spec, head)
+    data = data or image_bytes
+    payload = KernelPayload(data, (Layer("input", 0, len(data), "riscv-image"),),
+                            ArchHint("riscv", None, False, "RISC-V Image header"), container="riscv-image")
+    return data, image, payload, find_kallsyms(data, machine_hint="riscv")
+
+
+def entry_bytes(plan, data: bytes, address: int) -> bytes:
+    region = next(r for r in plan.regions if r.start <= address < r.start + r.backed)
+    offset = region.offset + address - region.start
+    return data[offset:offset + 4]
+
+
+def functions_land_on_their_code(plan, data: bytes, image) -> None:
+    planned = {s.name: s.address for s in plan.symbols}
+    names = [n for n, t, _a in image.symbols
+             if t in "Tt" and n.startswith(("alpha", "bravo", "init_")) and n in planned]
+    assert len(names) > 20
+    for name in names:
+        assert entry_bytes(plan, data, planned[name]) == ARM_ENTRY, name
+
+
+@pytest.mark.parametrize("linux_banner, head, source", [(True, 0x1000, "linux_banner"), (False, 0x1000, "derived"),
+                                                        (True, 0x2000, "linux_banner"), (False, 0x2000, "derived")])
+def test_a_riscv_image_starts_at_start_a_page_or_more_before_text(linux_banner, head, source):
+    spec = Spec(table_symbols=False, base=RISCV_TEXT + head - 0x1000, linux_banner=linux_banner)
+    data, image, payload, kallsyms = riscv_payload(spec, head)
+    plan = plan_load(payload, kallsyms)
+    assert (plan.platform, plan.base_source, plan.image_base) == ("linux-rv64gc", source, spec.base - head)
+    assert not plan.warnings and plan.regions[0].offset == 0
+    functions_land_on_their_code(plan, data, image)
+    assert plan.banner.address == spec.base + 0x5000 and entry_bytes(plan, data, plan.banner.address) == b"Linu"
+
+
+def test_a_riscv_image_head_from_start_or_assumed():
+    data, image, payload, kallsyms = riscv_payload(Spec(table_symbols=False, base=RISCV_TEXT, linux_banner=False))
+    start = dataclasses.replace(kallsyms, symbols=tuple(
+        dataclasses.replace(e, name="_start", address=RISCV_TEXT - 0x1000) if e.name == "head_entry" else e
+        for e in kallsyms.symbols))
+    plan = plan_load(payload, start)
+    assert (plan.base_source, plan.image_base) == ("_start", RISCV_TEXT - 0x1000)
+    functions_land_on_their_code(plan, data, image)
+    only_start = dataclasses.replace(start, symbols=tuple(
+        dataclasses.replace(e, name=f"q{e.index}") if e.name in ("_text", "_stext") else e for e in start.symbols))
+    assert plan_load(payload, only_start).base_source == "_start"
+    smudged = bytearray(data)
+    smudged[0xFF0:0x1000] = b"\x13" * 16  # no zero padding before _text: nothing decides where it is
+    _data, _image, smudged_payload, smudged_kallsyms = riscv_payload(Spec(table_symbols=False, base=RISCV_TEXT,
+                                                                          linux_banner=False), data=bytes(smudged))
+    assumed = plan_load(smudged_payload, smudged_kallsyms)
+    assert (assumed.base_source, assumed.image_base) == ("assumed", RISCV_TEXT - 0x1000)
+    assert any("RISC-V Image head" in w for w in assumed.warnings)
+    arm64 = plan_load(dataclasses.replace(payload, container="arm64-image"), kallsyms)
+    assert (arm64.base_source, arm64.image_base) == ("_text", RISCV_TEXT)  # other images start at _text
+
+
+@pytest.mark.parametrize("layout", ["place-relative", "anchored"])
+def test_riscv_relative_tables_put_start_at_the_link_address(layout):
+    data, image, payload, kallsyms = riscv_payload(Spec(layout=layout, table_symbols=False, base=RISCV_TEXT))
+    plan = plan_load(payload, kallsyms)
+    assert (plan.base_source, plan.image_base) == ("assumed", 0xFFFFFFFF80000000)  # KERNEL_LINK_ADDR is _start
+    functions_land_on_their_code(plan, data, image)
+    planned = {s.name: s.address for s in plan.symbols}
+    assert planned["head_entry"] == RISCV_TEXT  # the table values put _text a page after _start
+
+
+def test_the_banner_size_counts_the_newline_and_the_nul():
+    image, payload, kallsyms = raw_payload(Spec(header="arm64"), ArchHint("aarch64", 64, False, "h"))
+    banner = plan_load(payload, kallsyms).banner
+    assert banner.size == len(BANNER) + 1 and banner.text == BANNER.decode().rstrip("\n")
+    assert mapping._banner(b"xxLinux version 5.10 (a)\n\x00tail", 2)[3] == len(b"Linux version 5.10 (a)\n") + 1
+    assert mapping._banner(b"Linux version 1.2\xff tail")[3] == 0  # not ended by a NUL: no size
+    assert mapping._banner(b"Linux version 9.9 " + b"y" * 1000)[3] == 0
+    assert find_banner(b"xxLinux version 5.10 (a)\n\x00", 2) == (2, "Linux version 5.10 (a)", "5.10")
+
+
+def test_a_banner_elsewhere_does_not_place_the_riscv_text():
+    data, _image = riscv_image(Spec(table_symbols=False, base=RISCV_TEXT))
+    decoy = bytearray(data)
+    decoy[0x200:0x200 + len(BANNER) + 1] = BANNER + b"\x00"  # a first "Linux version" inside the head page
+    _data, _image, payload, kallsyms = riscv_payload(Spec(table_symbols=False, base=RISCV_TEXT), data=bytes(decoy))
+    plan = plan_load(payload, kallsyms)
+    assert (plan.base_source, plan.image_base) == ("derived", RISCV_TEXT - 0x1000)
+    bare = dataclasses.replace(kallsyms, symbols=tuple(dataclasses.replace(e, name=f"r{e.index}")
+                                                       if e.name in ("_text", "_stext") else e
+                                                       for e in kallsyms.symbols))
+    assert plan_load(payload, bare).base_source == "_text"  # neither _text nor _start: the generic fallback

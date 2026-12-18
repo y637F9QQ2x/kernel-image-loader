@@ -63,13 +63,18 @@ class ElfInfo:
 
 @dataclass(frozen=True, slots=True)
 class KernelPayload:
-    """A candidate kernel: the bytes, how they were unwrapped, the best architecture hint and ELF facts."""
+    """A candidate kernel: the bytes, how they were unwrapped, the best architecture hint and ELF facts.
+
+    ``container`` is what the bytes themselves start with (``identify``'s kind: ``riscv-image``, ``elf``,
+    ``raw``, ...), or empty when unknown.
+    """
 
     data: bytes
     layers: Tuple[Layer, ...]
     arch: ArchHint
     elf: Optional[ElfInfo] = None
     warnings: Tuple[str, ...] = ()
+    container: str = ""
 
     @property
     def description(self) -> str:
@@ -104,7 +109,7 @@ class KallsymsLayout:
     marker_width: int
     marker_count: int
     pointer_size: int
-    address_mode: str  # absolute, relative, relative-percpu, offsets-anchored, place-relative
+    address_mode: str  # absolute, relative, relative-percpu, offsets-anchored, place-relative, offsets-absolute
     addresses: int  # kallsyms_addresses or kallsyms_offsets
     relative_base_offset: Optional[int]
     relative_base: Optional[int]
@@ -176,10 +181,14 @@ class PlannedSymbol:
 
 @dataclass(frozen=True, slots=True)
 class Banner:
+    """The ``Linux version`` banner: ``text`` without its trailing newline; ``size`` is the bytes of the C string
+    (text, newline and the terminating NUL), or 0 when no NUL ended it within reach."""
+
     offset: int
     address: Optional[int]
     text: str
     version: str
+    size: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +230,7 @@ class LoadPlan:
     pointer_size: int
     big_endian: bool
     image_base: int  # where the kernel is loaded: its text PT_LOAD, or payload offset 0 of a raw image
-    base_source: str  # elf, table-symbol, _text, assumed
+    base_source: str  # elf, table-symbol, _text, _start, linux_banner, derived, assumed
     regions: Tuple[PlannedRegion, ...]
     sections: Tuple[PlannedSection, ...]
     symbols: Tuple[PlannedSymbol, ...]

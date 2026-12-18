@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bz2
+import gzip
 import importlib.util
 import lzma
 import random
@@ -516,3 +517,171 @@ def test_lz4_floods_end_at_once():
         lz4_legacy(tiny[:4 + 8 * 34], 0)  # ...a 34th does not
     with pytest.raises(LimitError):
         lz4_block(b"\xf0" + b"\xff" * (8 << 20) + b"\x00", 1 << 20)  # a length past the cap stops early
+
+
+# --------------------------------------------------------------------------- input meter, gzip headers, xz index
+
+
+def test_input_meter_grants_counts_and_gives_back():
+    meter = decompress.InputMeter(100)
+    assert meter.grant(60) == 60 and meter.grant(60) == 40 and meter.grant(1) == 0 and meter.used == 100
+    meter.give_back(30)
+    assert meter.used == 70
+    meter.give_back(1000)
+    assert meter.used == 0
+    with pytest.raises(ValueError):
+        decompress.InputMeter(-1)
+
+
+@pytest.mark.parametrize("codec", ("gzip", "xz", "lzma", "bzip2"))
+def test_a_meter_caps_the_input_a_decode_reads(codec):
+    stream = compress(codec, DATA)
+    meter = decompress.InputMeter(1 << 20)
+    decoded = decode_stream(codec, stream + b"GARBAGE AFTER THE STREAM", 0, meter=meter)
+    assert decoded.data == DATA and meter.used == decoded.consumed  # what lies after the stream is given back
+    with pytest.raises(ParseError, match="within the 10 input bytes"):
+        decode_stream(codec, stream, 0, meter=decompress.InputMeter(10))
+    with pytest.raises(LimitError):  # the output cap still wins while input is left
+        decode_stream(codec, stream, 0, max_out=100, meter=decompress.InputMeter(1 << 20))
+
+
+def test_a_metered_decode_reads_in_small_pieces():
+    noise = random.Random(3).randbytes(300000)  # stored deflate blocks: input as large as the output
+    stream = compress("gzip", noise)
+    meter = decompress.InputMeter(1 << 20)
+    with pytest.raises(LimitError):
+        decode_stream("gzip", stream, 0, max_out=1000, meter=meter)
+    assert meter.used == decompress.METERED_CHUNK  # one piece, not a whole IN_CHUNK, was handed over
+
+
+def gzip_header(flags: int, extra: bytes = b"") -> bytes:
+    return b"\x1f\x8b\x08" + bytes([flags]) + b"\x01" * 6 + extra
+
+
+def test_sniff_needs_the_optional_gzip_fields_to_end():
+    assert sniff(gzip_header(0x08, b"vmlinux\x00") + bytes(8), 0) == "gzip"  # FNAME
+    assert sniff(gzip_header(0x10, b"comment\x00") + bytes(8), 0) == "gzip"  # FCOMMENT
+    assert sniff(gzip_header(0x18, b"name\x00comment\x00") + bytes(8), 0) == "gzip"
+    assert sniff(gzip_header(0x04, b"\x03\x00abc") + bytes(8), 0) == "gzip"  # FEXTRA of 3 bytes
+    assert sniff(gzip_header(0x04, b"\xff\xff") + bytes(8), 0) is None  # FEXTRA longer than the data
+    assert sniff(gzip_header(0x04, b"\x01"), 0) is None  # FEXTRA length cut off
+    assert sniff(gzip_header(0x02, b"\x00"), 0) is None  # FHCRC past the end
+    assert sniff(gzip_header(0x02, b"\x00\x00"), 0) == "gzip"
+    assert sniff(gzip_header(0x08, b"A" * 10000 + b"\x00"), 0) is None  # the name does not end within reach
+    assert sniff(gzip_header(0x08, b"A" * (decompress.GZIP_MAX_STRING - 1) + b"\x00"), 0) == "gzip"
+    named = gzip.compress(DATA, mtime=0)
+    named = named[:3] + b"\x08" + named[4:10] + b"vmlinux\x00" + named[10:]
+    assert sniff(named, 0) == "gzip" and decode_stream("gzip", named, 0).data == DATA
+
+
+def xz_parts(stream: bytes):
+    """The index offset, index size and footer offset of a single-stream xz file."""
+    footer = len(stream) - 12
+    size = (int.from_bytes(stream[footer + 4:footer + 8], "little") + 1) * 4
+    return footer - size, size, footer
+
+
+def with_index(stream: bytes, body: bytes) -> bytes:
+    """``stream`` with its index replaced by ``body`` (indicator to padding; CRC32 and footer recomputed)."""
+    index, _size, footer = xz_parts(stream)
+    body += bytes(-len(body) % 4)
+    tail = (len(body) // 4).to_bytes(4, "little") + stream[footer + 8:footer + 10]
+    return (stream[:index] + body + zlib.crc32(body).to_bytes(4, "little") + zlib.crc32(tail).to_bytes(4, "little")
+            + tail + b"YZ")
+
+
+def test_xz_stream_size_checks_the_index_against_the_blocks():
+    stream = compress("xz", DATA)
+    index, size, footer = xz_parts(stream)
+    measured = xz_stream_size(stream, 0)
+    assert (measured.size, measured.index, measured.uncompressed) == (len(stream), index, len(DATA))
+    body = stream[index:footer - 4]
+    count, position = decompress._varint(decompress.ByteReader(body), 1)
+    assert count == 1
+    unpadded, after = decompress._varint(decompress.ByteReader(body), position)
+    assert with_index(stream, body) == stream  # the helper rebuilds the same bytes
+    with pytest.raises(ParseError, match="lists 2 blocks"):
+        xz_stream_size(with_index(stream, b"\x00\x02" + body[2:]), 0)
+    wrong = b"\x00\x01" + decompress_varint(unpadded + 4) + body[after:].rstrip(b"\x00")
+    with pytest.raises(ParseError, match="size of a block"):
+        xz_stream_size(with_index(stream, wrong), 0)
+    bad_crc = bytearray(stream)
+    bad_crc[footer - 1] ^= 1
+    with pytest.raises(ParseError, match="index CRC32"):
+        xz_stream_size(bytes(bad_crc), 0)
+    padded = bytearray(stream)
+    content = len(body.rstrip(b"\x00"))
+    if content < len(body):
+        padded[index + content] = 1
+        with pytest.raises(ParseError, match="padding"):
+            xz_stream_size(bytes(padded), 0)
+    backward = bytearray(stream)
+    tail = (size // 4).to_bytes(4, "little") + stream[footer + 8:footer + 10]  # one word too many
+    backward[footer:footer + 10] = zlib.crc32(tail).to_bytes(4, "little") + tail
+    with pytest.raises(ParseError, match="backward size"):
+        xz_stream_size(bytes(backward), 0)
+    flags = bytearray(stream)
+    flags[footer + 9] ^= 0x01  # the footer's stream flags differ from the header's
+    with pytest.raises(ParseError, match="no xz stream footer"):
+        xz_stream_size(bytes(flags), 0)
+    with pytest.raises(LimitError):  # the walk is capped by the output it may stand for
+        xz_stream_size(stream, 0, max_out=1000)
+
+
+def decompress_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        out.append((value & 0x7F) | (0x80 if value >> 7 else 0))
+        value >>= 7
+        if not value:
+            return bytes(out)
+
+
+def test_xz_index_with_several_blocks_and_empty_streams():
+    first = lzma.compress(DATA[:5000], format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
+    assert xz_stream_size(first + b"\x00" * 16, 0).size == len(first)  # stream padding after the footer is not part
+    empty = lzma.compress(b"", format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64)  # no block: the index lists none
+    measured = xz_stream_size(empty, 0)
+    assert measured.size == len(empty) and measured.uncompressed == 0
+    assert xz_uncompressed_size(empty, 0) == 0
+
+
+def empty_blocks_xz(blocks: int, sizes: bool = False) -> bytes:
+    """A complete xz stream (no check) of ``blocks`` LZMA2 blocks that hold no data; ``sizes`` puts the optional
+    compressed and uncompressed sizes in every block header."""
+    flags = b"\x00\x00"
+    out = bytearray(decompress.XZ_MAGIC + flags + zlib.crc32(flags).to_bytes(4, "little"))
+    fields = bytes([0xC0 if sizes else 0x00]) + (b"\x01\x00" if sizes else b"") + b"\x21\x01\x10"
+    header = bytes([(len(fields) + 1 + 4 + 3) // 4 - 1]) + fields
+    header += bytes(-(len(header) + 4) % 4)
+    header += zlib.crc32(header).to_bytes(4, "little")
+    for _ in range(blocks):
+        out += header + b"\x00" + bytes(-(len(header) + 1) % 4)
+    index = bytearray(b"\x00" + decompress_varint(blocks))
+    for _ in range(blocks):
+        index += decompress_varint(len(header) + 1) + b"\x00"
+    index += bytes(-len(index) % 4)
+    index += zlib.crc32(bytes(index)).to_bytes(4, "little")
+    tail = (len(index) // 4 - 1).to_bytes(4, "little") + flags
+    return bytes(out + index) + zlib.crc32(tail).to_bytes(4, "little") + tail + b"YZ"
+
+
+def test_xz_blocks_count_toward_the_walk_cap():
+    for sizes in (False, True):
+        stream = empty_blocks_xz(100, sizes)
+        measured = xz_stream_size(stream, 0)
+        assert measured.size == len(stream) and measured.uncompressed == 0 and xz_uncompressed_size(stream, 0) == 0
+        assert lzma.decompress(stream) == b""  # liblzma agrees that this is a valid stream
+        with pytest.raises(LimitError, match="blocks and LZMA2 chunks"):
+            xz_stream_size(stream, 0, max_out=4096)  # 100 empty blocks: more than 4 KiB of output can need
+    stream = compress("xz", DATA)
+    with pytest.raises(ParseError, match="run past the index"):
+        xz_uncompressed_size(stream, 0, decompress.XzStream(len(stream), len(DATA), 5))
+    with pytest.raises(ParseError, match="overlong"):
+        xz_stream_size(with_index(stream, b"\x00" + b"\x80" * 10 + b"\x01"), 0)
+
+
+def test_large_outputs_are_drained_in_chunks():
+    zeros = bytes(3 << 20)
+    for codec in ("lzma", "xz", "bzip2"):
+        assert decode_stream(codec, compress(codec, zeros), 0).data == zeros

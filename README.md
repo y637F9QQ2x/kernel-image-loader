@@ -22,7 +22,8 @@ messages come from the `Kernel Image Loader` logger.
   (the plugin first measures the frame and bounds its output from the block
   headers). An xz stream with a branch filter that Python's `lzma` does not
   know (arm64 or RISC-V BCJ on an older liblzma) goes to Binary Ninja's XZ
-  transform once its exact size has been read from the LZMA2 chunk headers.
+  transform once its exact size has been read from the LZMA2 chunk headers
+  and its index and footer have been found to match its blocks.
 - **kallsyms without `/proc/kallsyms`.** The token table is found from its
   single-character digit (or letter) tokens and accepted only when the exact
   `kallsyms_token_index` follows it; the markers, the names and
@@ -32,10 +33,11 @@ messages come from the `Kernel Image Loader` logger.
   2-byte name lengths (6.1), `kallsyms_seqs_of_names` between the markers and
   the token table (6.2, 6.3), the names-first table order (6.4 and later, also
   with absolute per-CPU values as x86_64 has it up to 6.14), `kallsyms_offsets`
-  relative to their own place with no `kallsyms_relative_base` (7.0 and later),
-  32-bit and 64-bit, both byte orders, 4-byte and pointer-size markers and
-  counts, and uncompressed (identity) token tables. When the kernel lists the
-  tables' own symbols, they cross-check the reading.
+  relative to their own place with no `kallsyms_relative_base` (7.0 and later)
+  or holding the absolute addresses of a 32-bit kernel that is not relocatable
+  (7.0 and later), 32-bit and 64-bit, both byte orders, 4-byte and
+  pointer-size markers and counts, and uncompressed (identity) token tables.
+  When the kernel lists the tables' own symbols, they cross-check the reading.
 - **Loading.** The architecture comes from the ELF payload, the wrapper ELF, the
   image header or the EFI zboot PE header, in that order; the platform is
   `linux-x86`, `linux-x86_64`, `linux-armv7`, `linux-armv7eb` (a Thumb-2 kernel,
@@ -45,7 +47,10 @@ messages come from the `Kernel Image Loader` logger.
   `linux-rv32gc` or `linux-rv64gc`. The load address comes from the ELF program
   headers (the PT_LOAD that holds `_text`, not a per-CPU segment linked at 0),
   from a kallsyms table symbol and the offset where that table was found
-  (exact), or from `_text` at the start of the image. When the view does not
+  (exact), or from `_text` at the start of the image. A RISC-V `Image` starts
+  at `_start`, a page or more before `_text`: that distance comes from `_start`
+  or `linux_banner` when kallsyms lists them, else from the page where the
+  head's padding ends and the functions' code begins. When the view does not
   already show the kernel there, the plugin adds memory regions at the link
   address (one per PT_LOAD, or split at `_etext`, `__start_rodata`,
   `__init_begin`, `__init_end`, `_sdata`, `_edata` and `__bss_start` for a raw
@@ -152,13 +157,19 @@ tests build.
   Thumb-2 kernels (recognized from the code, because `nm` clears the Thumb bit
   of function symbols) are handled as their formats are documented, and tested
   on synthetic images only; no real 7.x or Thumb-2 image has been checked yet.
+  From 7.0 the tables do not show the pointer size: it comes from the ELF file,
+  the image header or the platform of the view (when it is one for the same
+  architecture). When none of them says, a RISC-V, arm64, x86_64 or ppc64
+  kernel is taken to be 64-bit, any other by the alignment of its tables, and
+  the report says that it was inferred.
 - Binary Ninja 6.0 has no Linux platform for big-endian aarch64,
   little-endian mips64, LoongArch or s390: those kernels are reported with
   their symbols, and set `Platform override` to a suitable platform to apply
   them.
 - A headerless image without kallsyms table symbols is assumed to start at
-  `_text`; when nothing says where the kernel is linked, the usual address for
-  the architecture is used and the report says it is assumed. Other containers
+  `_text` (a RISC-V `Image` at `_start`); when nothing says where the kernel is
+  linked, the usual address for the architecture is used and the report says
+  it is assumed. Other containers
   (an Android `boot.img`, for example) are only searched for the compressed
   streams inside them; Container Formats Pack can unpack them first.
 - kallsyms does not record where functions end, so a few labels inside
@@ -167,9 +178,11 @@ tests build.
   already has its symbols). Each decompressed stream is limited to 256 MiB and
   all of them together to 512 MiB, an LZMA or xz dictionary may not exceed
   256 MiB, and for each codec only the first 256 streams with a plausible
-  header (among the first 65,536 magic-byte hits) are tried. The kallsyms
-  search has a fixed work budget per buffer, so input built to slow it down
-  ends with a note in the report.
+  header (among the first 65,536 magic-byte hits) are tried. Before a stream is
+  decoded in full, a trial decode may read 4 MiB of it, and the trials of one
+  buffer together twice its size plus 4 MiB. The kallsyms search has a fixed
+  work budget per buffer, so input built to slow it down ends with a note in
+  the report.
 
 ## Prior art
 

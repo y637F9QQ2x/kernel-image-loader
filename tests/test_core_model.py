@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from kernel_image_loader.core.model import (Analysis, ArchHint, KallsymsLayout, KernelPayload, Layer, LoadPlan,
+from kernel_image_loader.core.model import (Analysis, ArchHint, Banner, KallsymsLayout, KernelPayload, Layer, LoadPlan,
                                             PlannedRegion)
 
 
@@ -50,3 +50,10 @@ def test_region_end_and_plan_lookups():
     assert plan.count("functions") == 7 and plan.count("missing") == 0
     assert plan.skipped_count("pfx") == 2 and plan.skipped_count("other") == 0
     assert not Analysis(0, "", None, None, None).found
+
+
+def test_new_fields_default_for_older_callers():
+    assert Banner(0, 1, "Linux version 1", "1").size == 0  # no NUL known: the adapter falls back to the text
+    assert Banner(0, 1, "Linux version 1", "1", 17).size == 17
+    assert KernelPayload(b"", (), ArchHint()).container == ""
+    assert KernelPayload(b"", (), ArchHint(), container="riscv-image").container == "riscv-image"

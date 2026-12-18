@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 
 from kernel_image_loader.core.model import Analysis, Banner
@@ -130,3 +131,13 @@ def test_metadata_has_no_negative_integers_and_survives_unsigned_storage():
         view = bn.BinaryView(b"x")
         view.store_metadata("kernel_image_loader.state", summary)  # Binary Ninja stores integers unsigned
         assert view.query_metadata("kernel_image_loader.state") == json.loads(json.dumps(summary))
+
+
+def test_how_the_load_address_was_found_is_reported():
+    analysis = found_analysis()
+    for source, text in (("_start", "from _start at the start of the image"),
+                         ("linux_banner", "from linux_banner and the banner's place in the image, exact"),
+                         ("derived", "derived from where the functions start in the image"), ("assumed", "assumed")):
+        moved = dataclasses.replace(analysis, plan=dataclasses.replace(analysis.plan, base_source=source))
+        assert f"kernel loaded at 0xc0008000 ({text})" in base_comment(moved)
+        assert f"| Load address | 0xc0008000, {md_escape(text, 1024)} |" in markdown_report(moved, "t", "f")

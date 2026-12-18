@@ -257,3 +257,21 @@ def test_total_decoded_output_is_capped(monkeypatch):
     monkeypatch.setattr(unwrap, "MAX_TOTAL_OUTPUT", len(outer) + len(middle))
     found, errors = payloads(nested)
     assert any("add up to" in e for e in errors) and found[-1].data == middle
+
+
+def test_trials_stop_when_the_buffer_allowance_is_used(monkeypatch):
+    blob = b"".join(gzip.compress(bytes([n]) * 100, mtime=0) for n in range(4))
+    allowance = 2 * len(blob) + unwrap.TRIAL_INPUT
+    real = unwrap.decode_stream
+
+    def reads_everything(codec, data, offset, *, max_out, meter=None, **kwargs):
+        if meter is not None:  # a trial that read all it was allowed and found a real stream so far
+            meter.used = meter.limit
+            raise unwrap.LimitError("more than the trial output")
+        return real(codec, data, offset, max_out=max_out, **kwargs)
+
+    monkeypatch.setattr(unwrap, "decode_stream", reads_everything)
+    found, errors = payloads(blob)
+    assert len(found) == 3  # the input, then two streams: the trials of those read the whole allowance
+    assert errors == [f"input@0x0: the trial decodes read the {allowance} input bytes allowed for this buffer; the "
+                      "remaining streams are not tried"]

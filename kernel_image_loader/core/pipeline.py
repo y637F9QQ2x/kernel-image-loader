@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Callable, List, Mapping, Optional
+from typing import Callable, List, Mapping, Optional, Tuple
 
 from .decompress import MAX_OUTPUT, Decoder
 from .errors import ParseError
-from .kallsyms import find_kallsyms
-from .mapping import plan_load
-from .model import Analysis, ViewFacts
+from .kallsyms import RELATIVE_MODES, find_kallsyms
+from .mapping import PLATFORM_FACTS, plan_load
+from .model import Analysis, ArchHint, ViewFacts
 from .reader import poll
 from .unwrap import candidates
 
@@ -38,6 +38,33 @@ def _sha256(data: bytes, should_cancel: ShouldCancel) -> str:
     return digest.hexdigest()
 
 
+def _family(machine: Optional[str]) -> Optional[str]:
+    return {"x86_64": "x86", "ppc64": "ppc"}.get(machine or "", machine)
+
+
+def _hints(arch: ArchHint, view: Optional[ViewFacts]) -> Tuple[Optional[int], Optional[bool]]:
+    """The pointer size and byte order to prefer when searching ``arch``'s payload for kallsyms.
+
+    What the payload's headers say comes first.  The open view fills what
+    they leave unknown when they name no architecture at all, or when the
+    view's platform is one for the architecture they name (a RISC-V Image
+    header has no pointer size; a view opened as linux-rv64gc has one).
+    """
+    pointer = arch.bits // 8 if arch.bits in (32, 64) else None
+    big = arch.big_endian
+    if view is None:
+        return pointer, big
+    facts = dict(PLATFORM_FACTS).get(view.platform) if view.platform else None
+    if facts is not None and arch.machine is not None and _family(facts[0]) == _family(arch.machine):
+        return (pointer if pointer is not None else facts[1] // 8), (big if big is not None else facts[2])
+    if arch.source == "none":
+        if pointer is None and view.address_size in (4, 8):
+            pointer = view.address_size
+        if big is None:
+            big = view.big_endian
+    return pointer, big
+
+
 def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: Optional[Mapping[str, Decoder]] = None,
             progress: Progress = None, should_cancel: ShouldCancel = None) -> Analysis:
     """Find the kernel in ``data`` and plan how to load it.
@@ -59,18 +86,13 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
                               should_cancel=should_cancel, progress=progress):
         description = payload.description
         seen.append(f"{description} ({len(payload.data)} bytes)")
-        pointer_hint = payload.arch.bits // 8 if payload.arch.bits in (32, 64) else None
-        endian_hint = payload.arch.big_endian
-        if pointer_hint is None and view is not None and view.address_size in (4, 8) and \
-                payload.arch.source == "none":
-            pointer_hint = view.address_size
-        if endian_hint is None and view is not None and payload.arch.source == "none":
-            endian_hint = view.big_endian
+        pointer_hint, endian_hint = _hints(payload.arch, view)
         if progress is not None:
             progress(f"Searching {description} for kallsyms")
         try:
             kallsyms = find_kallsyms(payload.data, pointer_size_hint=pointer_hint, big_endian_hint=endian_hint,
-                                     should_cancel=should_cancel, progress=progress)
+                                     machine_hint=payload.arch.machine, should_cancel=should_cancel,
+                                     progress=progress)
         except ParseError as exc:
             errors.append(f"{description}: {exc}")
             continue
@@ -80,6 +102,11 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
         except ParseError as exc:
             errors.append(f"{description}: {exc}")
             continue
-        warnings = tuple(payload.warnings) + tuple(kallsyms.warnings) + tuple(plan.warnings)
+        inferred: Tuple[str, ...] = ()
+        if pointer_hint is None and kallsyms.layout.address_mode in RELATIVE_MODES:
+            inferred = (f"the {kallsyms.layout.address_mode} kallsyms tables do not record the pointer size and "
+                        f"nothing in the image names it; a {8 * kallsyms.layout.pointer_size}-bit kernel was "
+                        "inferred (open the file with the kernel's platform in Open with Options to decide it)",)
+        warnings = tuple(payload.warnings) + tuple(kallsyms.warnings) + tuple(plan.warnings) + inferred
         return Analysis(len(data), sha256, payload, kallsyms, plan, tuple(seen), warnings, tuple(errors))
     return Analysis(len(data), sha256, None, None, None, tuple(seen), (), tuple(errors))
