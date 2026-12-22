@@ -752,3 +752,16 @@ def elf_vmlinuz(payload: bytes, *, machine: str = "mips", big: bool = True, bits
 
 def variants(**overrides) -> Spec:
     return replace(Spec(), **overrides)
+
+
+def uimage(payload: bytes, *, arch: int = 5, comp: int = 1, image_type: int = 2, load: int = 0x80060000,
+           entry: int = 0x80060000, name: bytes = b"MIPS OpenWrt Linux-6.6.0", size: Optional[int] = None,
+           good_crc: bool = True) -> bytes:
+    """A U-Boot legacy image: the 64-byte big-endian header (U-Boot ``include/image.h``) and ``payload``."""
+    head = bytearray(64)
+    struct.pack_into(">IIIIIII", head, 0, 0x27051956, 0, 0x5F000000, len(payload) if size is None else size, load,
+                     entry, zlib.crc32(payload))
+    head[28:32] = bytes((5, arch, image_type, comp))
+    head[32:32 + len(name)] = name[:32]
+    struct.pack_into(">I", head, 4, zlib.crc32(bytes(head)) ^ (0 if good_crc else 1))
+    return bytes(head) + payload

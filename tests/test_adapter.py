@@ -509,3 +509,40 @@ def test_linux_banner_is_typed_with_its_newline_and_nul():
     other = mapped_view(image.data, platform="linux-aarch64")
     adapter.apply_analysis(other, unended)
     assert other.get_data_var_at(image.base + 0x5000).type.count == len(analysis.plan.banner.text) + 1
+
+
+def test_short_reads_are_noted_for_the_report(monkeypatch):
+    view = mapped_view(bytes(1000))
+    monkeypatch.setattr(view.file.raw, "read", lambda addr, length: b"\x00" * 10)
+    notes = []
+    assert adapter.read_source(view, notes=notes) == b"\x00" * 10
+    assert notes == [adapter.short_read_note(10, 1000)] and "only 10 of the file's 1000 bytes" in notes[0]
+    full = []
+    adapter.read_source(mapped_view(bytes(1000)), notes=full)
+    assert full == []
+
+
+def test_post_to_main_thread():
+    shown = []
+    adapter.post_to_main_thread(lambda: shown.append("headless"))
+    assert shown == ["headless"] and not bn.MAIN_THREAD  # headless: run right here
+    bn.STATE["ui"] = True
+    adapter.post_to_main_thread(lambda: shown.append("ui"))
+    assert shown == ["headless", "ui"] and len(bn.MAIN_THREAD) == 1
+    adapter.post_to_main_thread(lambda: 1 / 0)  # a failing dialog is logged, never raised
+    assert any("showing a message failed" in t for level, t, _g in bn.LOG if level == "error")
+
+
+def test_post_to_main_thread_falls_back_when_the_api_fails(monkeypatch):
+    bn.STATE["ui"] = True
+    shown = []
+
+    def broken(func):
+        raise RuntimeError("no main thread")
+
+    monkeypatch.setattr(bn, "execute_on_main_thread", broken)
+    adapter.post_to_main_thread(lambda: shown.append(1))
+    assert shown == [1] and any("not usable" in t for level, t, _g in bn.LOG if level == "debug")
+    monkeypatch.delattr(bn, "execute_on_main_thread")
+    adapter.post_to_main_thread(lambda: shown.append(2))
+    assert shown == [1, 2]

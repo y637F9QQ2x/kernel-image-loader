@@ -239,3 +239,48 @@ def test_a_task_that_fails_to_start_is_finished(monkeypatch):
     with pytest.raises(ZeroDivisionError):
         plugin._launch(view, lambda: plugin.LoadTask(view))
     assert not plugin._RUNNING and bn.STATE["tasks"] and all(task.finished for task in bn.STATE["tasks"])
+
+
+def test_dialogs_are_posted_after_the_guard_is_released(monkeypatch):
+    _image, view = arm64_view()
+    bn.STATE["ui"] = True
+    running_when_shown = []
+    real_report, real_message = adapter.show_report, adapter.show_message
+    monkeypatch.setattr(adapter, "show_report",
+                        lambda *a, **k: (running_when_shown.append(set(plugin._RUNNING)), real_report(*a, **k)))
+    monkeypatch.setattr(adapter, "show_message",
+                        lambda *a, **k: (running_when_shown.append(set(plugin._RUNNING)), real_message(*a, **k)))
+    task = plugin.load_kernel_image(view)
+    assert task.completed and bn.REPORTS and len(bn.MAIN_THREAD) == 1 and not task.dialogs
+    assert running_when_shown == [set()]
+    empty = mapped_view(bytes(4096), filename="/samples/empty.bin")
+    plugin.load_kernel_image(empty)
+    assert running_when_shown[1:] == [set(), set()] and len(bn.MAIN_THREAD) == 3  # message box, then report
+    assert "No kallsyms table" in bn.MESSAGES[-1][1]
+
+
+def test_failure_message_is_posted_after_the_guard_is_released(monkeypatch):
+    _image, view = arm64_view()
+    bn.STATE["ui"] = True
+    monkeypatch.setattr(plugin, "analyze", lambda *a, **k: 1 / 0)
+    states = []
+    monkeypatch.setattr(adapter, "show_message", lambda *a, **k: states.append(set(plugin._RUNNING)))
+    task = plugin.load_kernel_image(view)
+    assert not task.completed and states == [set()] and len(bn.MAIN_THREAD) == 1
+
+
+def test_headless_report_is_shown_without_the_main_thread():
+    _image, view = arm64_view()
+    plugin.show_report_command(view)
+    assert bn.REPORTS and not bn.MAIN_THREAD and not bn.MESSAGES
+
+
+def test_short_read_is_in_the_report(monkeypatch):
+    image, view = arm64_view()
+    keep = len(image.data) - 100
+    real = view.file.raw.read
+    monkeypatch.setattr(view.file.raw, "read", lambda addr, length: real(addr, length)[:max(0, keep - addr)])
+    task = plugin.show_report_command(view)
+    note = adapter.short_read_note(keep, len(image.data))
+    assert task.analysis.warnings[0] == note and note in bn.REPORTS[-1][2]
+    assert sum("could be read" in t for level, t, _g in bn.LOG if level == "warn") == 1  # logged once

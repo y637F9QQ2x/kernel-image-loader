@@ -71,7 +71,8 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
 
     Every unwrapped candidate is searched for kallsyms in order (the input,
     the declared payload, then streams found by magic) until one has them.
-    Problems with a candidate are collected in ``errors``; only
+    Problems with a candidate are collected in ``errors``; an unwrapping cap
+    that left streams untried is also listed in ``warnings``; only
     :class:`~.errors.AnalysisCancelled` propagates.
     """
     if not isinstance(data, bytes):
@@ -80,10 +81,11 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
         progress("Hashing the input")
     sha256 = _sha256(data, should_cancel)
     errors: List[str] = []
+    limits: List[str] = []
     seen: List[str] = []
     view = options.view
     for payload in candidates(data, decoders, max_out=options.max_output, errors=errors,
-                              should_cancel=should_cancel, progress=progress):
+                              should_cancel=should_cancel, progress=progress, limits=limits):
         description = payload.description
         seen.append(f"{description} ({len(payload.data)} bytes)")
         pointer_hint, endian_hint = _hints(payload.arch, view)
@@ -108,5 +110,6 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
                         f"nothing in the image names it; a {8 * kallsyms.layout.pointer_size}-bit kernel was "
                         "inferred (open the file with the kernel's platform in Open with Options to decide it)",)
         warnings = tuple(payload.warnings) + tuple(kallsyms.warnings) + tuple(plan.warnings) + inferred
-        return Analysis(len(data), sha256, payload, kallsyms, plan, tuple(seen), warnings, tuple(errors))
-    return Analysis(len(data), sha256, None, None, None, tuple(seen), (), tuple(errors))
+        return Analysis(len(data), sha256, payload, kallsyms, plan, tuple(seen), warnings + tuple(limits),
+                        tuple(errors))
+    return Analysis(len(data), sha256, None, None, None, tuple(seen), tuple(limits), tuple(errors))

@@ -14,7 +14,9 @@ messages come from the `Kernel Image Loader` logger.
   Ninja's PE view of a bzImage or EFI zboot image, the ELF view of a stripped
   `vmlinux`, or a Mapped view from Open with Options) and looks for the kernel:
   in the file itself, in the payload a header declares (the x86 setup header's
-  `payload_offset`, the EFI zboot header), and in compressed streams found by
+  `payload_offset`, the EFI zboot header, the data of a U-Boot legacy `uImage`
+  whose header CRC matches, cut out when it is stored uncompressed), and in
+  compressed streams found by
   their magic bytes (ARM zImage, ELF-wrapped `vmlinuz` of MIPS and PowerPC,
   `Image.gz`, `Image.lz4` and other whole-file streams). gzip, xz, LZMA and bzip2
   are decoded with the Python standard library, the LZ4 legacy frame of
@@ -39,7 +41,9 @@ messages come from the `Kernel Image Loader` logger.
   pointer-size markers and counts, and uncompressed (identity) token tables.
   When the kernel lists the tables' own symbols, they cross-check the reading.
 - **Loading.** The architecture comes from the ELF payload, the wrapper ELF, the
-  image header or the EFI zboot PE header, in that order; the platform is
+  image header (bzImage, ARM zImage, arm64 or RISC-V Image, or the `ih_arch`
+  field of a uImage, which gives no byte order) or the EFI zboot PE header, in
+  that order; the platform is
   `linux-x86`, `linux-x86_64`, `linux-armv7`, `linux-armv7eb` (a Thumb-2 kernel,
   recognized from the first instruction of its functions, gets `linux-thumb2`
   functions), `linux-aarch64`, `linux-mips`, `linux-mipsel`, `linux-mips64`,
@@ -66,6 +70,10 @@ messages come from the `Kernel Image Loader` logger.
   `[kernel-image-loader]` comment. `linux_banner` and the kallsyms tables are
   typed, and the start of the kernel gets a comment with the version and the
   load address.
+- Message boxes and the report are shown once the background task has
+  finished, so an open dialog does not keep the task running.
+- When the view returns fewer bytes than the file has, the report says how
+  many were read and the analysis covers only those.
 - One command changes the view in one undo step (the stored summary
   included); cancelling undoes it. Existing names, data you typed differently
   and existing regions and functions are kept, so running it again adds
@@ -99,7 +107,8 @@ How to open the image:
   (any image base works: the kernel is added at its own link address). For a
   headerless image (an ARM `Image` without a header, a MIPS `vmlinux.bin`) the
   platform you choose there, or the `Platform override` setting, says what the
-  kernel is.
+  kernel is. A U-Boot `uImage` names the architecture in its header, so a MIPS
+  or PowerPC `vmlinux.bin` inside one needs neither.
 - The Raw view cannot hold the kernel's mapping; the command says how to open
   the file instead.
 
@@ -169,18 +178,24 @@ tests build.
 - A headerless image without kallsyms table symbols is assumed to start at
   `_text` (a RISC-V `Image` at `_start`); when nothing says where the kernel is
   linked, the usual address for the architecture is used and the report says
-  it is assumed. Other containers
-  (an Android `boot.img`, for example) are only searched for the compressed
-  streams inside them; Container Formats Pack can unpack them first.
+  it is assumed. Other containers (an Android `boot.img` or a U-Boot FIT
+  image, for example) are only searched for the compressed streams inside
+  them; Container Formats Pack can unpack them first. A multi-file uImage is
+  searched the same way; its header still gives the architecture.
 - kallsyms does not record where functions end, so a few labels inside
   assembly routines become separate functions.
 - Files larger than 512 MiB are not read (a `vmlinux` with debug information
   already has its symbols). Each decompressed stream is limited to 256 MiB and
   all of them together to 512 MiB, an LZMA or xz dictionary may not exceed
   256 MiB, and for each codec only the first 256 streams with a plausible
-  header (among the first 65,536 magic-byte hits) are tried. Before a stream is
-  decoded in full, a trial decode may read 4 MiB of it, and the trials of one
-  buffer together twice its size plus 4 MiB. The kallsyms search has a fixed
+  header (among the first 65,536 magic-byte hits) are tried. At most 4 streams
+  are decoded in full in all, in file order (a declared payload first), so a
+  kernel stream that follows four other decodable streams (a ramdisk-first
+  firmware blob, for example) is not reached. Before a stream is decoded in
+  full, a trial decode may read 4 MiB of it, and the trials of one buffer
+  together twice its size plus 4 MiB. When one of these limits leaves streams
+  untried, the report lists it under Warnings and the log has it at warning
+  level. The kallsyms search has a fixed
   work budget per buffer, so input built to slow it down ends with a note in
   the report.
 

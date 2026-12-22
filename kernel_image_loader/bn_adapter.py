@@ -15,8 +15,8 @@ from .core.report import (METADATA_FORMAT, METADATA_VERSION, alias_comment, bann
 
 __all__ = ["LOGGER_NAME", "MAX_SOURCE_BYTES", "METADATA_KEY", "REGION_PREFIX", "SECTION_PREFIX", "ApplyOptions",
            "ApplySummary", "SourceTooLarge", "already_mapped", "apply_analysis", "check_view", "conflict", "decoders",
-           "log", "merge_comment", "read_source", "show_message", "show_report", "source_view", "stored_state",
-           "ui_enabled", "view_facts"]
+           "log", "merge_comment", "post_to_main_thread", "read_source", "short_read_note", "show_message",
+           "show_report", "source_view", "stored_state", "ui_enabled", "view_facts"]
 
 LOGGER_NAME = "Kernel Image Loader"
 #: Where the versioned summary of the last load is stored (``bv.query_metadata``).
@@ -62,6 +62,28 @@ def show_message(title: str, text: str, *, error: bool = False, warning: bool = 
     bn.show_message_box(title, text, bn.MessageBoxButtonSet.OKButtonSet, icon)
 
 
+def post_to_main_thread(action: Callable[[], None]) -> None:
+    """Run ``action`` on the UI thread without waiting for it (a dialog then never holds a worker thread).
+
+    Headless, or when the UI cannot take it, ``action`` runs right here.
+    Whatever ``action`` raises is logged, never propagated.
+    """
+    def guarded() -> None:
+        try:
+            action()
+        except Exception as exc:  # a dialog that fails must not break the caller or the UI thread
+            log("error", f"showing a message failed: {exc}")
+
+    poster = getattr(bn, "execute_on_main_thread", None)
+    if ui_enabled() and callable(poster):
+        try:
+            poster(guarded)
+            return
+        except Exception as exc:  # an API difference: show it from this thread instead
+            log("debug", f"execute_on_main_thread is not usable: {exc}")
+    guarded()
+
+
 def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
     shower = getattr(bv, "show_markdown_report", None) if bv is not None else None
     if callable(shower):
@@ -97,9 +119,19 @@ def source_view(bv):
     return view
 
 
+def short_read_note(read: int, length: int) -> str:
+    """The warning for a file that could not be read in full."""
+    return (f"only {read} of the file's {length} bytes could be read; the analysis covers those bytes only (the "
+            "Input size is the part that was read)")
+
+
 def read_source(bv, *, max_bytes: int = MAX_SOURCE_BYTES, progress: Progress = None,
-                cancelled: Cancelled = None) -> bytes:
-    """Every byte of the file behind ``bv``, read in 4 MiB chunks (cancellable)."""
+                cancelled: Cancelled = None, notes: Optional[List[str]] = None) -> bytes:
+    """Every byte of the file behind ``bv``, read in 4 MiB chunks (cancellable).
+
+    When the view returns fewer bytes than its length, the bytes read so far
+    are returned and :func:`short_read_note` is appended to ``notes``.
+    """
     view = source_view(bv)
     start = int(view.start)
     length = int(view.end) - start
@@ -117,6 +149,8 @@ def read_source(bv, *, max_bytes: int = MAX_SOURCE_BYTES, progress: Progress = N
         chunks.append(chunk)
         if len(chunk) < wanted:
             log("warn", f"only {offset + len(chunk)} of the file's {length} bytes could be read")
+            if notes is not None:
+                notes.append(short_read_note(offset + len(chunk), length))
             break
     return b"".join(chunks)
 

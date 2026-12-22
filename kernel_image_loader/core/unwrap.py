@@ -5,7 +5,10 @@ header (``Documentation/arch/x86/boot.rst``), the ARM zImage header
 (``Documentation/arch/arm/booting.rst``), the arm64 and RISC-V ``Image``
 headers (``Documentation/arch/arm64/booting.rst``,
 ``Documentation/arch/riscv/boot-image-header.rst``) and the EFI zboot header
-(``MZ``, ``zimg``, payload offset and size, compression type).
+(``MZ``, ``zimg``, payload offset and size, compression type) and the U-Boot
+legacy image header (``include/image.h``: a 64-byte big-endian header with
+the magic 0x27051956, a header CRC, the data size, load address, entry
+point, architecture, image type and compression).
 
 :func:`candidates` yields the input itself, then each payload it can unwrap:
 the header-declared payload first, then compressed streams found by their
@@ -15,11 +18,13 @@ decodes, :data:`MAX_HITS` plausible streams and :data:`MAX_RAW_HITS` magic
 hits per codec, a 64 KiB trial decode before each full one that may read at
 most :data:`TRIAL_INPUT` bytes, all trials of one buffer reading at most
 twice its size plus :data:`TRIAL_INPUT` in all, and :data:`MAX_TOTAL_OUTPUT`
-decoded bytes in all).
+decoded bytes in all).  A cap that leaves streams untried is also added to
+the ``limits`` list, so callers can show it as a warning.
 """
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from typing import Callable, Iterator, List, Mapping, Optional, Tuple
 
@@ -30,7 +35,8 @@ from .model import ArchHint, ElfInfo, KernelPayload, Layer
 from .reader import ByteReader, Ticker, find_iter, poll
 
 __all__ = ["MAX_DECODES", "MAX_DEPTH", "MAX_HITS", "MAX_RAW_HITS", "MAX_TOTAL_OUTPUT", "PE_MACHINES", "TRIAL_INPUT",
-           "TRIAL_OUTPUT", "ImageInfo", "candidates", "identify", "merge_hints"]
+           "TRIAL_OUTPUT", "UIMAGE_ARCHES", "UIMAGE_HEADER", "UIMAGE_MAGIC", "ImageInfo", "candidates", "identify",
+           "merge_hints"]
 
 MAX_DEPTH = 3
 MAX_DECODES = 4
@@ -53,9 +59,23 @@ PE_MACHINES = (
     (0x6232, ("loongarch", 32)), (0x6264, ("loongarch", 64)),
 )
 
+#: The U-Boot legacy image (uImage) magic and header size (``struct legacy_img_hdr``, big-endian).
+UIMAGE_MAGIC = 0x27051956
+UIMAGE_HEADER = 64
+#: uImage ``ih_arch`` values (U-Boot ``IH_ARCH_*``) and the architecture they name; PowerPC covers both widths.
+UIMAGE_ARCHES = (
+    (2, ("arm", 32)), (3, ("x86", 32)), (5, ("mips", 32)), (6, ("mips", 64)), (7, ("ppc", None)),
+    (22, ("aarch64", 64)), (24, ("x86_64", 64)), (26, ("riscv", None)),
+)
+#: uImage ``ih_type`` values whose data is the kernel itself (IH_TYPE_KERNEL, IH_TYPE_KERNEL_NOLOAD).
+_UIMAGE_KERNEL_TYPES = (2, 14)
+#: uImage ``ih_comp`` values (U-Boot ``IH_COMP_*``).
+_UIMAGE_COMP = ((0, "none"), (1, "gzip"), (2, "bzip2"), (3, "lzma"), (4, "lzo"), (5, "lz4"), (6, "zstd"))
+
 #: How much a hint is trusted, by where it came from.
 _RANKS = (("ELF payload", 5), ("wrapper ELF", 4), ("bzImage header", 3), ("ARM zImage header", 3),
-          ("arm64 Image header", 3), ("RISC-V Image header", 3), ("EFI zboot PE header", 2), ("PE header", 1))
+          ("arm64 Image header", 3), ("RISC-V Image header", 3), ("uImage header", 3), ("EFI zboot PE header", 2),
+          ("PE header", 1))
 
 Progress = Optional[Callable[[str], None]]
 ShouldCancel = Optional[Callable[[], bool]]
@@ -65,12 +85,14 @@ ShouldCancel = Optional[Callable[[], bool]]
 class ImageInfo:
     """What the first bytes of a buffer say: its ``kind``, an architecture hint and a declared payload."""
 
-    kind: str  # bzimage, arm-zimage, arm64-image, riscv-image, efi-zboot, pe, elf, raw
+    kind: str  # uimage, bzimage, arm-zimage, arm64-image, riscv-image, efi-zboot, pe, elf, raw
     arch: ArchHint
     payload_offset: Optional[int] = None
     payload_size: Optional[int] = None
     codec: Optional[str] = None
     notes: Tuple[str, ...] = ()
+    #: The declared payload is stored uncompressed: it is cut out and searched instead of the whole buffer.
+    uncompressed: bool = False
 
 
 def _pe_machine(reader: ByteReader) -> Optional[Tuple[str, int]]:
@@ -83,10 +105,38 @@ def _pe_machine(reader: ByteReader) -> Optional[Tuple[str, int]]:
     return next((arch for value, arch in PE_MACHINES if value == machine), None)
 
 
+def _uimage(data: bytes) -> Optional[ImageInfo]:
+    """The U-Boot legacy header at the start of ``data``, when its magic and header CRC match."""
+    reader = ByteReader(data, True)
+    if reader.size < UIMAGE_HEADER or reader.u32(0) != UIMAGE_MAGIC:
+        return None
+    header = bytearray(reader.bytes_at(0, UIMAGE_HEADER))
+    header[4:8] = bytes(4)
+    if zlib.crc32(bytes(header)) != reader.u32(4):
+        return None
+    length, load, entry = reader.u32(12), reader.u32(16), reader.u32(20)
+    arch_code, image_type, comp = reader.u8(29), reader.u8(30), reader.u8(31)
+    raw_name = reader.bytes_at(32, 32).split(b"\x00", 1)[0]
+    name = raw_name.decode("ascii") if raw_name and all(0x20 <= b < 0x7F for b in raw_name) else "?"
+    known = dict(UIMAGE_ARCHES).get(arch_code)
+    arch = ArchHint(known[0], known[1], None, "uImage header") if known else ArchHint()
+    comp_name = dict(_UIMAGE_COMP).get(comp, f"unknown ({comp})")
+    notes = [f"U-Boot uImage {name}: architecture {arch_code}, type {image_type}, {comp_name} data of {length} "
+             f"bytes, load address {load:#x}, entry point {entry:#x}"]
+    if image_type not in _UIMAGE_KERNEL_TYPES or not length:
+        notes.append("the uImage data is not a single kernel: it is searched by its magic bytes")
+        return ImageInfo("uimage", arch, notes=tuple(notes))
+    codec = sniff(data, UIMAGE_HEADER) if UIMAGE_HEADER < reader.size else None
+    return ImageInfo("uimage", arch, UIMAGE_HEADER, length, codec, tuple(notes), uncompressed=comp == 0)
+
+
 def identify(data: bytes) -> ImageInfo:
     """Recognize the container format at the start of ``data`` (never raises for short or odd input)."""
     reader = ByteReader(data)
     size = reader.size
+    uimage = _uimage(data)
+    if uimage is not None:
+        return uimage
     if size >= 0x250 and reader.u16(0x1FE) == 0xAA55 and reader.bytes_at(0x202, 4) == b"HdrS":
         version = reader.u16(0x206)
         setup = reader.u8(0x1F1) or 4
@@ -174,8 +224,15 @@ class _Budget:
         self.output = 0
 
 
+def _limit(errors: List[str], limits: Optional[List[str]], text: str) -> None:
+    """Record a cap that leaves data untried: in ``errors`` (as before) and in ``limits`` (shown as a warning)."""
+    errors.append(text)
+    if limits is not None:
+        limits.append(text)
+
+
 def _streams(node: _Node, info: ImageInfo, errors: List[str],
-             should_cancel: ShouldCancel) -> List[Tuple[int, str, str, Optional[int]]]:
+             should_cancel: ShouldCancel, limits: Optional[List[str]] = None) -> List[Tuple[int, str, str, Optional[int]]]:
     """``(offset, codec, how found, declared size)`` of the streams to try, declared payload first."""
     data = node.data
     streams: List[Tuple[int, str, str, Optional[int]]] = []
@@ -202,13 +259,13 @@ def _streams(node: _Node, info: ImageInfo, errors: List[str],
             ticker.tick()
             raw += 1
             if raw > MAX_RAW_HITS:
-                errors.append(f"{_where(node)}: more than {MAX_RAW_HITS} {codec} magic hits were found; only the "
-                              f"first {MAX_RAW_HITS} are looked at (the next is at {hit:#x})")
+                _limit(errors, limits, f"{_where(node)}: more than {MAX_RAW_HITS} {codec} magic hits were found; "
+                                       f"only the first {MAX_RAW_HITS} are looked at (the next is at {hit:#x})")
                 break
             if hit not in seen and sniff(data, hit) == codec:
                 if plausible >= MAX_HITS:
-                    errors.append(f"{_where(node)}: more than {MAX_HITS} plausible {codec} streams were found; only "
-                                  f"the first {MAX_HITS} are tried (the next is at {hit:#x})")
+                    _limit(errors, limits, f"{_where(node)}: more than {MAX_HITS} plausible {codec} streams were "
+                                           f"found; only the first {MAX_HITS} are tried (the next is at {hit:#x})")
                     break
                 scanned.append((hit, codec, "magic", None))
                 seen.add(hit)
@@ -219,8 +276,18 @@ def _streams(node: _Node, info: ImageInfo, errors: List[str],
 
 def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decoder]], max_out: int,
             max_decodes: int, max_depth: int, errors: List[str], should_cancel: ShouldCancel,
-            progress: Progress) -> Iterator[Tuple[str, object]]:
+            progress: Progress, limits: Optional[List[str]] = None) -> Iterator[Tuple[str, object]]:
     info = identify(node.data)
+    if info.uncompressed and node.depth < max_depth:
+        # The header is not part of the kernel: search the declared data alone, so offset 0 is the kernel's start.
+        offset, length = info.payload_offset or 0, info.payload_size or 0
+        if offset + length <= len(node.data):
+            layer = Layer(info.kind, offset, length, "; ".join(info.notes))
+            yield "child", _Node(node.data[offset:offset + length], node.layers + (layer,), node.depth + 1,
+                                 merge_hints(info.arch, node.inherited))
+            return
+        errors.append(f"{info.kind}: the declared uncompressed data ({offset:#x}, {length} bytes) runs past the end "
+                      f"of the {len(node.data)}-byte input")
     elf_info: Optional[ElfInfo] = None
     hints = [info.arch, node.inherited]
     warnings: List[str] = []
@@ -241,13 +308,13 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
     # each read the whole buffer (a gzip header whose file name never ends, a chain of empty stored blocks).
     allowance = 2 * len(node.data) + TRIAL_INPUT
     trial_read = 0
-    for offset, codec, how, declared in _streams(node, info, errors, should_cancel):
+    for offset, codec, how, declared in _streams(node, info, errors, should_cancel, limits):
         if budget.decodes >= max_decodes:
-            errors.append(f"{_where(node)}: more compressed streams than the {max_decodes} that are decoded")
+            _limit(errors, limits, f"{_where(node)}: more compressed streams than the {max_decodes} that are decoded")
             return
         poll(should_cancel)
         if trial_read >= allowance:
-            errors.append(_allowance_used(node, allowance))
+            _limit(errors, limits, _allowance_used(node, allowance))
             return
         where = f"{_where(node)}: {codec} stream at {offset:#x}"
         meter = InputMeter(min(TRIAL_INPUT, allowance - trial_read))
@@ -263,7 +330,7 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         except ParseError as exc:
             trial_read += meter.used
             if trial_read >= allowance:  # this trial may have been cut short by the allowance, not by its data
-                errors.append(_allowance_used(node, allowance))
+                _limit(errors, limits, _allowance_used(node, allowance))
                 return
             if how == "declared":
                 errors.append(f"{where}: {exc.message}")
@@ -271,8 +338,8 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         trial_read += meter.used
         room = MAX_TOTAL_OUTPUT - budget.output
         if room <= 0:
-            errors.append(f"{_where(node)}: the streams decoded so far add up to {MAX_TOTAL_OUTPUT} bytes; no more "
-                          "are decoded")
+            _limit(errors, limits, f"{_where(node)}: the streams decoded so far add up to {MAX_TOTAL_OUTPUT} bytes; "
+                                   "no more are decoded")
             return
         budget.decodes += 1
         if progress is not None:
@@ -284,7 +351,7 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
             errors.append(f"{where}: {exc.message}")
             continue
         budget.output += len(decoded.data)
-        notes = []
+        notes = list(info.notes) if how == "declared" and info.kind == "uimage" else []
         if not decoded.complete:
             notes.append(decoded.note)
         elif decoded.note:
@@ -313,11 +380,14 @@ def _allowance_used(node: _Node, allowance: int) -> str:
 
 def candidates(data: bytes, decoders: Optional[Mapping[str, Decoder]] = None, *, max_out: int = MAX_OUTPUT,
                max_decodes: int = MAX_DECODES, max_depth: int = MAX_DEPTH, errors: Optional[List[str]] = None,
-               should_cancel: ShouldCancel = None, progress: Progress = None) -> Iterator[KernelPayload]:
+               should_cancel: ShouldCancel = None, progress: Progress = None,
+               limits: Optional[List[str]] = None) -> Iterator[KernelPayload]:
     """Yield ``data`` itself, then every payload unwrapped from it, depth first, lazily.
 
     Problems with a stream (corrupt, unsupported, over the size cap) are
-    appended to ``errors`` and the next candidate is tried;
+    appended to ``errors`` and the next candidate is tried; a cap that leaves
+    streams untried is also appended to ``limits`` when it is given.  The
+    uncompressed data of a uImage is yielded in place of the whole input.
     :class:`AnalysisCancelled` propagates.
     """
     if not isinstance(data, bytes):
@@ -327,7 +397,8 @@ def candidates(data: bytes, decoders: Optional[Mapping[str, Decoder]] = None, *,
     sink: List[str] = errors if errors is not None else []
     budget = _Budget()
     root = _Node(data, (Layer("input", 0, len(data), identify(data).kind),), 0, ArchHint())
-    stack = [_events(root, budget, decoders, max_out, max_decodes, max_depth, sink, should_cancel, progress)]
+    stack = [_events(root, budget, decoders, max_out, max_decodes, max_depth, sink, should_cancel, progress,
+                     limits)]
     while stack:
         try:
             kind, value = next(stack[-1])
@@ -339,4 +410,4 @@ def candidates(data: bytes, decoders: Optional[Mapping[str, Decoder]] = None, *,
         else:
             node: _Node = value  # type: ignore[assignment]
             stack.append(_events(node, budget, decoders, max_out, max_decodes, max_depth, sink, should_cancel,
-                                 progress))
+                                 progress, limits))

@@ -116,6 +116,7 @@ LOG: List[tuple] = []  # (level, text, logger)
 MESSAGES: List[tuple] = []  # (title, text, buttons, icon)
 REPORTS: List[tuple] = []  # (view or None, title, contents, plaintext)
 PROMPTS: List[tuple] = []  # (function name, args)
+MAIN_THREAD: List[Any] = []  # the callables posted with execute_on_main_thread, in order
 RESPONSES: Dict[str, List[Any]] = {}
 STATE: Dict[str, Any] = {"ui": False}
 
@@ -154,6 +155,7 @@ def reset() -> None:
     MESSAGES.clear()
     REPORTS.clear()
     PROMPTS.clear()
+    MAIN_THREAD.clear()
     RESPONSES.clear()
     STATE.clear()
     STATE.update({"ui": False, "transforms": {}, "platforms": dict(DEFAULT_PLATFORMS), "tasks": []})
@@ -356,6 +358,12 @@ class BackgroundTaskThread(BackgroundTask):
 
 def core_ui_enabled() -> bool:
     return bool(STATE["ui"])
+
+
+def execute_on_main_thread(func: Callable[[], Any]) -> None:
+    """Records ``func`` and runs it at once (the real one queues it on the UI thread and returns)."""
+    MAIN_THREAD.append(func)
+    func()
 
 
 def show_message_box(title: str, text: str, buttons: MessageBoxButtonSet = MessageBoxButtonSet.OKButtonSet,

@@ -3,17 +3,21 @@
 Both commands run as a cancellable background task; only one task runs per
 view at a time.  Load Kernel Image reads the file behind the view, finds the
 kernel and its kallsyms tables, and applies the plan to the view in one undo
-step.  Show Report (No Changes) does the same analysis and only reports.
+step.  Show Report (No Changes) does the same analysis and only reports.  A task
+collects its message boxes and report while it runs and posts them to the UI
+thread once it has finished, so a dialog never holds the task (or the
+per-view guard) open.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import threading
 import traceback
 from dataclasses import dataclass
-from typing import Callable, Optional, Set, Tuple, Union
+from typing import Callable, List, Optional, Set, Tuple, Union
 
 import binaryninja as bn
 
@@ -164,6 +168,15 @@ class _Task(bn.BackgroundTaskThread):
         self.guard: Optional[object] = None
         self.completed = False
         self.analysis: Optional[Analysis] = None
+        #: Dialogs to show once the task has finished (message boxes and the report).
+        self.dialogs: List[Callable[[], None]] = []
+
+    def _tell(self, text: str, *, level: str = "info") -> None:
+        """Log ``text`` now; in the UI also show it in a message box once the task has finished."""
+        adapter.log(level, text)
+        if adapter.ui_enabled():
+            self.dialogs.append(functools.partial(adapter.show_message, MENU, text, error=level == "error",
+                                                  warning=level == "warn"))
 
     def _progress(self, text: str) -> None:
         self.progress = f"{MENU}: {text}"
@@ -179,21 +192,26 @@ class _Task(bn.BackgroundTaskThread):
         except Exception:
             adapter.log("error", f"{type(self).__name__} failed:\n{traceback.format_exc()}")
             if adapter.ui_enabled():
-                adapter.show_message(MENU, "The command failed; the details are in the log.", error=True)
+                self.dialogs.append(functools.partial(adapter.show_message, MENU,
+                                                      "The command failed; the details are in the log.", error=True))
         finally:
             if self.guard is not None:
                 with _RUNNING_LOCK:
                     _RUNNING.discard(self.guard)
+            dialogs, self.dialogs = self.dialogs, []
+            for dialog in dialogs:
+                adapter.post_to_main_thread(dialog)
 
     def _run(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
     def _analyze(self) -> Optional[Analysis]:
         self._progress("Reading the file")
+        read_notes: List[str] = []
         try:
-            data = adapter.read_source(self.bv, progress=self._progress, cancelled=self._cancelled)
+            data = adapter.read_source(self.bv, progress=self._progress, cancelled=self._cancelled, notes=read_notes)
         except adapter.SourceTooLarge as exc:
-            _notify(f"{_file_name(self.bv)}: {exc}. Nothing was changed.", level="warn")
+            self._tell(f"{_file_name(self.bv)}: {exc}. Nothing was changed.", level="warn")
             return None
         options = AnalyzeOptions(platform_override=self.options.platform or None, view=adapter.view_facts(self.bv))
         analysis = analyze(data, options, adapter.decoders(), progress=self._progress,
@@ -202,6 +220,8 @@ class _Task(bn.BackgroundTaskThread):
             adapter.log("warn", warning)
         for error in analysis.errors:
             adapter.log("debug", error)
+        if read_notes:  # already logged by read_source; the report says it too
+            analysis = dataclasses.replace(analysis, warnings=tuple(read_notes) + analysis.warnings)
         self.analysis = analysis
         return analysis
 
@@ -210,14 +230,15 @@ class _Task(bn.BackgroundTaskThread):
             return
         title = _title(self.bv)
         name = _file_name(self.bv)
-        adapter.show_report(self.bv, title, markdown_report(analysis, title, name, applied),
-                            plaintext_report(analysis, title, name, applied))
+        self.dialogs.append(functools.partial(adapter.show_report, self.bv, title,
+                                              markdown_report(analysis, title, name, applied),
+                                              plaintext_report(analysis, title, name, applied)))
 
     def _nothing_found(self, analysis: Analysis, force: bool) -> bool:
         if analysis.found:
             return False
         detail = f" ({analysis.errors[-1]})" if analysis.errors else ""
-        _notify(f"No kallsyms table was found in {_file_name(self.bv)}; nothing was changed.{detail}", level="warn")
+        self._tell(f"No kallsyms table was found in {_file_name(self.bv)}; nothing was changed.{detail}", level="warn")
         self._report(analysis, force=force)
         self.completed = True
         return True
@@ -238,7 +259,7 @@ class LoadTask(_Task):
         assert analysis.plan is not None
         self.refusal = adapter.check_view(self.bv, analysis.plan) or adapter.conflict(self.bv, analysis)
         if self.refusal is not None:
-            _notify(f"{_file_name(self.bv)}: {self.refusal} Nothing was changed.", level="warn")
+            self._tell(f"{_file_name(self.bv)}: {self.refusal} Nothing was changed.", level="warn")
             self._report(analysis)
             self.completed = True
             return

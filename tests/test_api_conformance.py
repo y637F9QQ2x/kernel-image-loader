@@ -42,6 +42,7 @@ MODULE_FUNCTIONS = {
     "log.py": ["log_debug", "log_info", "log_warn", "log_error"],
     "interaction.py": ["show_message_box", "show_markdown_report"],
     "__init__.py": ["core_ui_enabled"],
+    "mainthread.py": ["execute_on_main_thread"],
 }
 CLASS_METHODS = {
     ("plugin.py", "PluginCommand"): ["register"],

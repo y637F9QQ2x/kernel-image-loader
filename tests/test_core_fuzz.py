@@ -6,7 +6,9 @@ import dataclasses
 import json
 import os
 import random
+import struct
 import time
+import zlib
 from typing import Callable, Optional, Sequence, Tuple
 
 import pytest
@@ -16,7 +18,7 @@ from kernel_image_loader.core.errors import ParseError
 from kernel_image_loader.core.model import ArchHint, KernelPayload, Layer
 
 from kernelfixtures import (DECODERS, Spec, arm_zimage, bzimage, compress, efi_zboot, elf_file, elf_vmlinuz,
-                            kernel_image, lz4_block_compress, xz_unknown_filter, zstd_frame)
+                            kernel_image, lz4_block_compress, uimage, xz_unknown_filter, zstd_frame)
 
 #: Mutations per parser (the suite's rule asks for at least 2000).
 ITERATIONS = 2500
@@ -282,3 +284,28 @@ def test_fuzz_analyze_end_to_end_and_reports():
                 assert "\r" not in line and "\u202e" not in line
             json.dumps(report.metadata_summary(analysis))
     assert found > ITERATIONS // 20
+
+
+def test_fuzz_uimage_identify_and_candidates():
+    """uImage headers: mutated headers (the CRC refreshed half of the time so the fields themselves are reached)."""
+    rng = random.Random(21)
+    image = kernel_image(SMALL).data
+    sources = [uimage(compress("gzip", image)), uimage(image, comp=0), uimage(compress("lzma", image), comp=3),
+               uimage(b"\x1f\x8b\x08\x00" + bytes(40), image_type=4), uimage(b"", comp=0)]
+    fields = [(12, 4), (16, 4), (20, 4), (28, 1), (29, 1), (30, 1), (31, 1)]
+    kinds = ("uimage", "bzimage", "arm-zimage", "arm64-image", "riscv-image", "efi-zboot", "pe", "elf", "raw")
+    for number in range(ITERATIONS):
+        data = bytearray(mutate(rng, sources[number % len(sources)], fields, (0, 0x40)))
+        if number % 2 and len(data) >= 64:
+            data[4:8] = bytes(4)
+            struct.pack_into(">I", data, 4, zlib.crc32(bytes(data[:64])))
+        data = bytes(data)
+        info = unwrap.identify(data)
+        assert info.kind in kinds
+        if info.payload_offset is not None:
+            assert info.payload_offset == unwrap.UIMAGE_HEADER or info.kind != "uimage"
+        if number % 5 == 0:
+            errors = []
+            found = run(lambda: list(unwrap.candidates(data, DECODERS, errors=errors, limits=[])))
+            assert found is not None and 1 <= len(found) <= 6
+            assert all(isinstance(e, str) for e in errors)
