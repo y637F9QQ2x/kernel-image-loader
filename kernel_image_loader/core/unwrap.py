@@ -196,14 +196,23 @@ def _streams(node: _Node, info: ImageInfo, errors: List[str],
     ticker = Ticker(should_cancel)
     for codec, magic in MAGICS:
         plausible = 0
-        for hit in find_iter(data, magic, limit=MAX_RAW_HITS, should_cancel=should_cancel):
+        raw = 0
+        # One hit more than the caps allow is looked for, so that a cap is reported only when it drops a hit.
+        for hit in find_iter(data, magic, limit=MAX_RAW_HITS + 1, should_cancel=should_cancel):
             ticker.tick()
+            raw += 1
+            if raw > MAX_RAW_HITS:
+                errors.append(f"{_where(node)}: more than {MAX_RAW_HITS} {codec} magic hits were found; only the "
+                              f"first {MAX_RAW_HITS} are looked at (the next is at {hit:#x})")
+                break
             if hit not in seen and sniff(data, hit) == codec:
+                if plausible >= MAX_HITS:
+                    errors.append(f"{_where(node)}: more than {MAX_HITS} plausible {codec} streams were found; only "
+                                  f"the first {MAX_HITS} are tried (the next is at {hit:#x})")
+                    break
                 scanned.append((hit, codec, "magic", None))
                 seen.add(hit)
                 plausible += 1
-                if plausible >= MAX_HITS:
-                    break
     streams.extend(sorted(scanned))
     return streams
 

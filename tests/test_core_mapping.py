@@ -276,6 +276,55 @@ def test_regions_are_clipped_to_the_address_space():
     assert [(r.start, r.backed, r.unbacked) for r in regions] == [((1 << 32) - 0x100, 0x100, 0)]
 
 
+def test_elf_segments_and_bss_left_out_of_the_plan_are_reported(monkeypatch):
+    _image, payload, kallsyms = elf_payload(Spec())
+    info = payload.elf
+    plain = plan_load(payload, kallsyms)
+    assert not any("not mapped" in w for w in plain.warnings)
+    many = tuple(ElfSegment(0x10_0000_0000 + n * 0x1000, 0, 0x10, 0x10, 4) for n in range(70))
+    plan = plan_load(dataclasses.replace(payload, elf=dataclasses.replace(info, segments=info.segments + many)),
+                     kallsyms)
+    dropped = len(info.segments) + 70 - mapping.MAX_REGIONS
+    assert f"at least {dropped} PT_LOAD segments after the first {mapping.MAX_REGIONS} are not mapped" in plan.warnings
+    extra = (ElfSegment((1 << 64) - 0x100, 0, 0x1000, 0x3000, 6), ElfSegment(1 << 64, 0, 16, 16, 6))
+    plan = plan_load(dataclasses.replace(payload, elf=dataclasses.replace(info, segments=info.segments + extra)),
+                     kallsyms)
+    number = len(info.segments)
+    assert (f"PT_LOAD {number} at {(1 << 64) - 0x100:#x} runs past the top of the address space; {0x1000 - 0x100} "
+            "file bytes are not mapped") in plan.warnings
+    assert any(w.startswith(f"PT_LOAD {number} at {(1 << 64) - 0x100:#x}: {0x2000} of its {0x2000} zero-filled")
+               for w in plan.warnings)
+    assert f"PT_LOAD {number + 1} at {1 << 64:#x} is outside the 64-bit address space; its 16 bytes are not mapped" \
+        in plan.warnings
+    monkeypatch.setattr(mapping, "MAX_FILL", 0x100)
+    bss = (ElfSegment(0x20_0000_0000, 0, 0x10, 0x1010, 6),)
+    plan = plan_load(dataclasses.replace(payload, elf=dataclasses.replace(info, segments=info.segments + bss)),
+                     kallsyms)
+    region = next(r for r in plan.regions if r.start == 0x20_0000_0000)
+    assert region.unbacked == 0x100
+    assert any(f"{0x1000 - 0x100} of its {0x1000} zero-filled (bss) bytes are not mapped" in w for w in plan.warnings)
+
+
+def test_raw_bytes_and_bss_left_out_of_the_plan_are_reported():
+    warnings = []
+    regions, _sections = mapping._raw_regions(0x1000, (1 << 32) - 0x100, {"_end": (1 << 32) + 0x5000}, 1 << 32,
+                                              warnings)
+    assert [(r.start, r.backed, r.unbacked) for r in regions] == [((1 << 32) - 0x100, 0x100, 0)]
+    assert f"the last {0x1000 - 0x100} bytes of the image lie at or above the top of the 32-bit address space and " \
+        "are not mapped" in warnings
+    assert any(w.startswith(f"_end ({(1 << 32) + 0x5000:#x})") and "bss up to it is not mapped" in w for w in warnings)
+    warnings = []
+    far = 0x8000_0000 + 0x1000 + mapping.MAX_FILL + 1
+    regions, _sections = mapping._raw_regions(0x1000, 0x8000_0000, {"_end": far}, 1 << 32, warnings)
+    assert regions[-1].end == 0x8000_1000
+    assert warnings == [f"_end ({far:#x}) is {far - 0x8000_1000:#x} bytes past the end of the image, more than "
+                        f"{mapping.MAX_FILL} bytes or past the top of the address space; the bss up to it is not "
+                        "mapped"]
+    warnings = []
+    regions, _sections = mapping._raw_regions(0x1000, 0x8000_0000, {"_end": 0x8000_3000}, 1 << 32, warnings)
+    assert regions[-1].end == 0x8000_3000 and warnings == []  # a bss within the cap is mapped, nothing to report
+
+
 def in_space(plan, bits):
     top = 1 << bits
     assert all(0 <= r.start < r.end <= top for r in plan.regions)

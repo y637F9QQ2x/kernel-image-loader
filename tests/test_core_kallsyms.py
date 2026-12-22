@@ -270,8 +270,51 @@ def test_only_the_first_tables_are_decoded(monkeypatch):
     monkeypatch.setattr(ks, "MAX_TABLES", 1)
     result = find_kallsyms(small.data + bytes(64) + large.data)
     assert result.layout.count == len(small.symbols)
+    assert "2 token tables were found; only the first 1 are decoded" in result.warnings  # the larger one is dropped
     with pytest.raises(ParseError, match="only the first 1 are decoded"):
         find_kallsyms(bytes(5000) + small.data[small.tables["kallsyms_token_table"]:] + bytes(64) + large.data)
+    monkeypatch.setattr(ks, "MAX_TABLES", 64)
+    assert not any("not decoded" in w or "only the first" in w
+                   for w in find_kallsyms(small.data + bytes(64) + large.data).warnings)
+
+
+def test_a_budget_stop_after_one_table_decodes_is_reported(monkeypatch):
+    small = kernel_image(Spec(filler=False, functions=40))
+    large = kernel_image(Spec())
+    real = ks._from_table
+    calls = []
+
+    def limited(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise LimitError("the kallsyms search needs more work than allowed")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ks, "_from_table", limited)
+    result = find_kallsyms(small.data + bytes(64) + large.data)
+    assert result.layout.count == len(small.symbols)
+    assert any(w.startswith("at least 1 token tables were not decoded") and "more work" in w for w in result.warnings)
+
+
+def test_the_anchor_hit_cap_is_reported(monkeypatch):
+    small = kernel_image(Spec(filler=False, functions=40))
+    large = kernel_image(Spec())
+    monkeypatch.setattr(ks, "MAX_ANCHOR_HITS", 1)
+    data = small.data + bytes(64) + large.data
+    result = find_kallsyms(data)
+    assert result.layout.count == len(small.symbols)  # the larger table's anchor is past the cap
+    second = len(small.data) + 64 + large.data.index(DIGIT_ANCHOR)
+    assert (f"more than 1 digit anchors of a token table were found; only the first 1 are looked at (the next is "
+            f"at {second:#x})") in result.warnings
+    noise = (DIGIT_ANCHOR + b"\xff") * 3
+    notes = []
+    tables = find_token_tables(noise + large.data, notes=notes)  # the letter anchor finds the table instead
+    assert [t.start for t in tables] == [large.tables["kallsyms_token_table"] + len(noise)]
+    assert len(notes) == 1 and notes[0].startswith("more than 1 digit anchors")
+    monkeypatch.setattr(ks, "MAX_ANCHOR_HITS", 4096)
+    notes = []
+    assert len(find_token_tables(data, notes=notes)) == 2 and notes == []
+    assert not any("anchors" in w for w in find_kallsyms(large.data).warnings)
 
 
 @pytest.mark.parametrize("big", [False, True])

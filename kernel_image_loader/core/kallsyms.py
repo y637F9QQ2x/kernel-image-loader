@@ -221,12 +221,24 @@ def token_table_at(data: bytes, anchor: int, first: int, budget: Optional[WorkBu
 
 
 def find_token_tables(data: bytes, *, should_cancel: ShouldCancel = None,
-                      budget: Optional[WorkBudget] = None) -> List[TokenTable]:
-    """Every confirmed token table: digit anchors first, the letter anchor only when no digit anchor confirms one."""
+                      budget: Optional[WorkBudget] = None, notes: Optional[List[str]] = None) -> List[TokenTable]:
+    """Every confirmed token table: digit anchors first, the letter anchor only when no digit anchor confirms one.
+
+    When an anchor has more than :data:`MAX_ANCHOR_HITS` hits, the rest are not looked at and a message is
+    appended to ``notes``.
+    """
     budget = budget if budget is not None else WorkBudget(MAX_WORK, "the kallsyms search", should_cancel)
     tables: Dict[int, TokenTable] = {}
-    for anchor, first in ((DIGIT_ANCHOR, 0x30), (LETTER_ANCHOR, 0x61)):
-        for hit in find_iter(data, anchor, limit=MAX_ANCHOR_HITS, should_cancel=should_cancel):
+    for anchor, first, kind in ((DIGIT_ANCHOR, 0x30, "digit"), (LETTER_ANCHOR, 0x61, "letter")):
+        hits = 0
+        # One hit more than the cap is looked for, so that the cap is reported only when it drops a hit.
+        for hit in find_iter(data, anchor, limit=MAX_ANCHOR_HITS + 1, should_cancel=should_cancel):
+            hits += 1
+            if hits > MAX_ANCHOR_HITS:
+                if notes is not None:
+                    notes.append(f"more than {MAX_ANCHOR_HITS} {kind} anchors of a token table were found; only "
+                                 f"the first {MAX_ANCHOR_HITS} are looked at (the next is at {hit:#x})")
+                break
             budget.spend(64)  # walking 256 tokens: about 500 short searches
             table = token_table_at(data, hit, first, budget)
             if table is not None and table.start not in tables:
@@ -806,7 +818,8 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
     budget = WorkBudget(MAX_WORK, "the kallsyms search", should_cancel)
     if progress is not None:
         progress("Searching for the kallsyms token table")
-    tables = find_token_tables(data, should_cancel=should_cancel, budget=budget)
+    capped: List[str] = []  # caps that may have dropped a table: reported even when a table decodes
+    tables = find_token_tables(data, should_cancel=should_cancel, budget=budget, notes=capped)
     if big_endian_hint is not None:
         tables.sort(key=lambda t: t.big_endian != big_endian_hint)
     best: Optional[Kallsyms] = None
@@ -815,16 +828,16 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
     chains: Dict[Tuple[int, int, bool], int] = {}
     reasons: List[str] = []
     if len(tables) > MAX_TABLES:
-        reasons.append(f"{len(tables)} token tables were found; only the first {MAX_TABLES} are decoded")
+        capped.append(f"{len(tables)} token tables were found; only the first {MAX_TABLES} are decoded")
         tables = tables[:MAX_TABLES]
-    for table in tables:
+    for number, table in enumerate(tables):
         poll(should_cancel)
         if progress is not None:
             progress(f"Decoding kallsyms at {table.start:#x}")
         try:
             result = _from_table(data, table, pointer_size_hint, should_cancel, budget, machine_hint, chains)
         except LimitError as exc:
-            reasons.append(str(exc))
+            capped.append(f"at least {len(tables) - number} token tables were not decoded: {exc}")
             break
         except ParseError as exc:
             reasons.append(str(exc))
@@ -834,6 +847,7 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
             best, best_number = result, len(decoded) - 1
         del result  # a smaller table is dropped at once: only the largest stays in memory
     if best is None:
+        reasons = capped + reasons
         detail = f" ({'; '.join(reasons[:3])})" if reasons else ""
         raise ParseError(f"no kallsyms table{detail}")
     if len(decoded) > 1:
@@ -841,4 +855,7 @@ def find_kallsyms(data: bytes, *, pointer_size_hint: Optional[int] = None, big_e
                            if number != best_number)
         best = Kallsyms(best.layout, best.symbols, best.out_of_order, best.invalid_names,
                         best.warnings + (f"other kallsyms tables were found ({others}); the largest is used",))
+    if capped:
+        best = Kallsyms(best.layout, best.symbols, best.out_of_order, best.invalid_names,
+                        best.warnings + tuple(capped))
     return best

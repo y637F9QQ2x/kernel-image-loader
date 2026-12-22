@@ -539,8 +539,10 @@ class _Writer:
                 except Exception as exc:
                     self.error(f"could not name {what}: {exc}")
 
-    def data_var(self, address: int, type_obj, what: str) -> None:
+    def data_var(self, address: int, make_type: Callable[[], Any], what: str) -> None:
+        """Type ``address`` with ``make_type()``; building the type is inside the guard, like the edit itself."""
         try:
+            type_obj = make_type()
             existing = self.bv.get_data_var_at(address)
             if existing is not None and str(existing.type) == str(type_obj):
                 return  # typed like this already (an earlier run)
@@ -557,11 +559,11 @@ class _Writer:
         if banner is not None and banner.address is not None and self.mapped(banner.address):
             # The whole C string: text, newline and NUL (the text alone when no NUL ended it within reach).
             size = banner.size or len(banner.text) + 1
-            self.data_var(banner.address, bn.Type.array(bn.Type.char(), size), "linux_banner")
+            self.data_var(banner.address, lambda: bn.Type.array(bn.Type.char(), size), "linux_banner")
         for label in self.plan.table_labels:
             self.check()
             if self.mapped(label.address):
-                self.data_var(label.address, _table_type(label), label.name)
+                self.data_var(label.address, lambda: _table_type(label), label.name)
 
     def comment(self, address: int, lines: List[str]) -> None:
         """Write this run's ``lines`` at ``address`` (one write; earlier runs' lines are replaced)."""
@@ -679,6 +681,12 @@ def apply_analysis(bv, analysis: Analysis, options: ApplyOptions = ApplyOptions(
         log("warn", "cancelled while applying; every change of this run was undone" if summary.reverted else
             "cancelled while applying; the changes made so far are kept (use Undo to revert them)")
         return summary
+    except Exception:
+        # An unexpected failure reverts the undo step too: take back what it leaves behind, as for a cancel.
+        summary.reverted = state.reverted
+        if summary.reverted:
+            writer.undo_leftovers()
+        raise
     try:
         bv.update_analysis()
     except Exception as exc:

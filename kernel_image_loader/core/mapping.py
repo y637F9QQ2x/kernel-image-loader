@@ -287,18 +287,36 @@ def _base(payload: KernelPayload, kallsyms: Kallsyms, named: Dict[str, int], mac
     return default, "assumed", None
 
 
-def _elf_regions(payload: KernelPayload, top: int) -> Tuple[List[PlannedRegion], List[PlannedSection]]:
-    """One region per PT_LOAD (clipped to the ``top`` of the address space), and the ALLOC sections inside them."""
+def _elf_regions(payload: KernelPayload, top: int,
+                 warnings: List[str]) -> Tuple[List[PlannedRegion], List[PlannedSection]]:
+    """One region per PT_LOAD (clipped to the ``top`` of the address space), and the ALLOC sections inside them.
+
+    Every byte a cap or the address space leaves out is reported in ``warnings``.
+    """
     elf = payload.elf
     assert elf is not None
     regions: List[PlannedRegion] = []
     fill_left = MAX_TOTAL_FILL
+    if len(elf.segments) > MAX_REGIONS:
+        warnings.append(f"at least {len(elf.segments) - MAX_REGIONS} PT_LOAD segments after the first {MAX_REGIONS} "
+                        "are not mapped")
     for number, segment in enumerate(elf.segments[:MAX_REGIONS]):
-        if not segment.memsz or segment.vaddr >= top:
+        if not segment.memsz:
+            continue
+        if segment.vaddr >= top:
+            warnings.append(f"PT_LOAD {number} at {segment.vaddr:#x} is outside the {top.bit_length() - 1}-bit "
+                            f"address space; its {segment.memsz} bytes are not mapped")
             continue
         room = top - segment.vaddr
         backed = min(segment.filesz, room)
         unbacked = min(segment.memsz - segment.filesz, MAX_FILL, fill_left, room - backed)
+        if backed < segment.filesz:
+            warnings.append(f"PT_LOAD {number} at {segment.vaddr:#x} runs past the top of the address space; "
+                            f"{segment.filesz - backed} file bytes are not mapped")
+        if unbacked < segment.memsz - segment.filesz:
+            warnings.append(f"PT_LOAD {number} at {segment.vaddr:#x}: {segment.memsz - segment.filesz - unbacked} "
+                            f"of its {segment.memsz - segment.filesz} zero-filled (bss) bytes are not mapped (at "
+                            f"most {MAX_FILL} per segment and {MAX_TOTAL_FILL} in all are)")
         if not backed + unbacked:
             continue
         fill_left -= unbacked
@@ -316,19 +334,28 @@ def _elf_regions(payload: KernelPayload, top: int) -> Tuple[List[PlannedRegion],
     return regions, sections
 
 
-def _raw_regions(size: int, base: int, cuts: Dict[str, int],
-                 top: int) -> Tuple[List[PlannedRegion], List[PlannedSection]]:
+def _raw_regions(size: int, base: int, cuts: Dict[str, int], top: int,
+                 warnings: Optional[List[str]] = None) -> Tuple[List[PlannedRegion], List[PlannedSection]]:
     """Regions of a raw image split at the section boundaries it names (clipped to the address space).
 
     Payload offset 0 goes to ``base``; bytes that would land below address 0
     (a kernel found inside a larger dump) or at or above ``top`` are left out.
+    Bytes left out at the top and a bss that is not mapped are reported in ``warnings``.
     """
+    if warnings is None:
+        warnings = []
     low = max(base, 0)
     payload_end = min(base + size, top)
     if payload_end <= low:
         return [], []
+    if base + size > top:
+        warnings.append(f"the last {base + size - top} bytes of the image lie at or above the top of the "
+                        f"{top.bit_length() - 1}-bit address space and are not mapped")
     end = cuts.get("_end")
     limit = end if end is not None and payload_end < end <= min(payload_end + MAX_FILL, top) else payload_end
+    if end is not None and end > payload_end and limit == payload_end:
+        warnings.append(f"_end ({end:#x}) is {end - payload_end:#x} bytes past the end of the image, more than "
+                        f"{MAX_FILL} bytes or past the top of the address space; the bss up to it is not mapped")
     points = [(low, "text", "code")]
     for name, label, semantics in _CUTS:
         address = cuts.get(name)
@@ -587,7 +614,7 @@ def plan_load(payload: KernelPayload, kallsyms: Kallsyms, *, platform_override: 
     size = len(payload.data)
     elf = payload.elf
     if elf is not None and elf.segments:
-        regions, sections = _elf_regions(payload, top)
+        regions, sections = _elf_regions(payload, top, warnings)
 
         def to_va(offset: int) -> Optional[int]:
             address = offset_to_va(elf, offset)
@@ -600,7 +627,7 @@ def plan_load(payload: KernelPayload, kallsyms: Kallsyms, *, platform_override: 
         for name in _CUT_NAMES:
             if name in named:
                 cuts[name] = (named[name] + anchor) & (top - 1) if anchor is not None else named[name]
-        regions, sections = _raw_regions(size, base, cuts, top)
+        regions, sections = _raw_regions(size, base, cuts, top, warnings)
         if base < 0 and regions:
             warnings.append(f"the image starts {-base:#x} bytes below address 0 at this load address; those bytes "
                             "are not mapped")

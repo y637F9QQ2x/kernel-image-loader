@@ -401,6 +401,44 @@ def test_cancelling_removes_what_the_undo_step_left_behind():
     assert any(kind == "remove-region" for kind, _name in view.mutations)
 
 
+def test_an_unexpected_error_removes_what_the_undo_step_left_behind(monkeypatch):
+    image = kernel_image(Spec(header="arm64"))
+    for transaction in (True, False):
+        view = bn.BinaryView(image.data, view_type="Mapped", no_arch=True, raw=raw_view(image.data))
+        view.undo_skips_memory_map = True  # a build whose undo step does not take back regions or the platform
+        if not transaction:
+            view.undoable_transaction = None
+        analysis = analysis_for(view, override="linux-aarch64")
+        monkeypatch.setattr(adapter, "base_comment", lambda _analysis: 1 / 0)  # outside every per-edit guard
+        with pytest.raises(ZeroDivisionError):
+            adapter.apply_analysis(view, analysis)
+        assert view.reverted == 1
+        assert not view.memory_map.regions and view.platform is None and view.arch is None
+        assert any(kind == "remove-region" for kind, _name in view.mutations)
+        monkeypatch.undo()
+
+
+def test_a_table_type_that_cannot_be_built_is_counted_as_an_error(monkeypatch):
+    image = kernel_image(Spec(header="arm64"))
+    view = mapped_view(image.data, platform="linux-aarch64")
+    analysis = analysis_for(view)
+    broken = analysis.plan.table_labels[0]
+    real = adapter._table_type
+
+    def table_type(label):
+        if label is broken:
+            raise ValueError("no such integer width")
+        return real(label)
+
+    monkeypatch.setattr(adapter, "_table_type", table_type)
+    summary = adapter.apply_analysis(view, analysis)
+    assert summary.errors == 1 and not summary.cancelled and view.reverted == 0
+    assert view.get_data_var_at(broken.address) is None
+    others = [t for t in analysis.plan.table_labels[1:]]
+    assert others and all(view.get_data_var_at(t.address) is not None for t in others)
+    assert any(f"could not type {broken.name}" in t and "no such integer width" in t for _l, t, _g in bn.LOG)
+
+
 def test_regions_from_other_tools_are_seen_in_the_memory_map(monkeypatch):
     image = kernel_image(Spec(header="arm64"))
     monkeypatch.setattr(bn.BinaryView, "segments", property(lambda self: list(self._segments)))

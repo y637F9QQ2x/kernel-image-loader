@@ -583,6 +583,16 @@ def lz4_block(src: bytes, max_out: int, should_cancel: ShouldCancel = None) -> b
             raise ParseError("LZ4 block ends with a match instead of literals", position)
 
 
+def _lz4_stop(trailer: bool, full: bool, position: int, produced: int) -> Tuple[bool, str]:
+    """``(complete, note)`` of an LZ4 legacy frame that stops at the block at ``position``."""
+    if trailer:
+        return True, "ends with the appended uncompressed size"
+    if full:  # the last block held 8 MiB: the frame should go on
+        return False, (f"the LZ4 stream is truncated or corrupt: the block at {position:#x} after a full 8 MiB "
+                       f"block does not decode; only the first {produced} bytes are decoded")
+    return True, ""
+
+
 def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_cancel: ShouldCancel = None,
                progress: Progress = None) -> Decoded:
     """Decode the LZ4 legacy frame at ``offset``: the magic, then blocks of a u32 size and an LZ4 block.
@@ -593,7 +603,11 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
     so far), at a block that decodes to nothing, or at a block that does not
     decode once one block has.  Every block but the last holds 8 MiB, so a
     frame with more than ``max_out // 8 MiB + 1`` blocks raises
-    :class:`LimitError` (a flood of tiny blocks ends at once).
+    :class:`LimitError` (a flood of tiny blocks ends at once).  After a full
+    8 MiB block the frame should go on: a value equal to the output so far is
+    first decoded as a block and read as the appended size only when it does
+    not decode, and a later block that is too large, runs past the input or
+    does not decode marks the result incomplete (``complete`` False).
     """
     reader = ByteReader(data)
     if reader.u32(offset) != LZ4_LEGACY_MAGIC:
@@ -603,29 +617,41 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
     blocks = 0
     cap = max_out // LZ4_BLOCK_MAX + 1
     note = ""
+    complete = True
     while reader.contains(position, 4):
         poll(should_cancel)
         size = reader.u32(position)
         if size == 0 or size == LZ4_LEGACY_MAGIC:
             break
-        if blocks and size == len(out) & 0xFFFFFFFF:
-            note = "ends with the appended uncompressed size"
+        full = bool(blocks) and len(out) % LZ4_BLOCK_MAX == 0  # the last block was full: another should follow
+        trailer = bool(blocks) and size == len(out) & 0xFFFFFFFF
+        if trailer and not full:
+            complete, note = _lz4_stop(trailer, full, position, len(out))
             break
         if size > LZ4_BOUND or not reader.contains(position + 4, size):
+            complete, note = _lz4_stop(trailer, full, position, len(out))
             break
         if blocks >= cap:
+            if trailer:
+                complete, note = _lz4_stop(trailer, full, position, len(out))
+                break
             raise LimitError(f"LZ4 stream has more than {cap} blocks: more than {max_out} bytes", offset)
         room = max_out - len(out)
         try:
             block = lz4_block(reader.view[position + 4:position + 4 + size], min(LZ4_BLOCK_MAX, room), should_cancel)
         except LimitError:
+            if trailer:
+                complete, note = _lz4_stop(trailer, full, position, len(out))
+                break
             if room <= LZ4_BLOCK_MAX:
                 raise LimitError(f"LZ4 stream decompresses to more than {max_out} bytes", offset) from None
             if blocks:
+                complete, note = _lz4_stop(trailer, full, position, len(out))
                 break
             raise ParseError("LZ4 legacy block expands to more than 8 MiB", position) from None
         except ParseError:
             if blocks:
+                complete, note = _lz4_stop(trailer, full, position, len(out))
                 break
             raise
         if not block:
@@ -636,7 +662,7 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
         _report(progress, "LZ4", len(out))
     if not blocks:
         raise ParseError("LZ4 legacy frame holds no block", offset)
-    return Decoded(bytes(out), position - offset, True, note)
+    return Decoded(bytes(out), position - offset, complete, note)
 
 
 # --------------------------------------------------------------------------- zstd

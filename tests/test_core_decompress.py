@@ -174,6 +174,68 @@ def test_lz4_legacy_blocks_larger_than_8_mib():
         lz4_legacy(frame(ok, nine), 0, max_out=200)
 
 
+def full_lz4_block(byte: bytes = b"k", size: int = decompress.LZ4_BLOCK_MAX) -> bytes:
+    """An LZ4 block that decodes to exactly ``size`` (8 MiB): one literal, one long match, five closing literals."""
+    match = size - 6
+    extra = match - 4 - 15
+    return (b"\x1f" + byte + b"\x01\x00" + b"\xff" * (extra // 255) + bytes([extra % 255]) + b"\x50" + byte * 5)
+
+
+def test_lz4_legacy_stops_after_a_full_block_are_incomplete():
+    full = full_lz4_block()
+    assert len(lz4_block(full, decompress.LZ4_BLOCK_MAX)) == decompress.LZ4_BLOCK_MAX
+    complete = lz4_legacy(frame(full, full_lz4_block(b"m")), 0)
+    assert complete.complete and len(complete.data) == 2 * decompress.LZ4_BLOCK_MAX
+    for tail, why in (
+            ((decompress.LZ4_BOUND + 1).to_bytes(4, "little") + bytes(16), "too large"),
+            ((1000).to_bytes(4, "little") + bytes(10), "runs past the input"),
+            ((4).to_bytes(4, "little") + b"\x10a\x00\x00", "corrupt"),
+            ((len(full) + 4).to_bytes(4, "little") + b"\x1fa\x01\x00" + b"\xff" * (len(full) - 6) + b"\x00\x00",
+             "expands past 8 MiB")):
+        cut = lz4_legacy(frame(full) + tail, 0)
+        assert len(cut.data) == decompress.LZ4_BLOCK_MAX, why
+        assert not cut.complete and "truncated or corrupt" in cut.note and f"{4 + 4 + len(full):#x}" in cut.note, why
+        assert cut.consumed == 8 + len(full), why
+    short = lz4_legacy(frame(lz4_block_compress(b"short " * 10)) + (1000).to_bytes(4, "little") + bytes(10), 0)
+    assert short.complete and not short.note  # a short last block ends the frame: what follows is other data
+    ended = lz4_legacy(frame(full), 0)
+    assert ended.complete and not ended.note  # the end of the input after a full block
+
+
+def literal_lz4_block(size: int) -> bytes:
+    """An LZ4 block of exactly ``size`` bytes holding one run of literals (it decodes to a bit less)."""
+    count = next(c for c in range(size - 2, 15, -1) if 2 + (c - 15) // 255 + c == size)
+    extra = count - 15
+    literals = (bytes(range(256)) * (count // 256 + 1))[:count]
+    block = b"\xf0" + b"\xff" * (extra // 255) + bytes([extra % 255]) + literals
+    assert len(block) == size
+    return block
+
+
+def test_lz4_legacy_a_block_the_size_of_the_output_so_far_is_decoded_first():
+    full = full_lz4_block()
+    block = literal_lz4_block(decompress.LZ4_BLOCK_MAX)  # compressed size 8 MiB: the output after one full block
+    tail = lz4_block(block, decompress.LZ4_BLOCK_MAX)
+    decoded = lz4_legacy(frame(full, block), 0)
+    assert decoded.data[decompress.LZ4_BLOCK_MAX:] == tail and len(decoded.data) == decompress.LZ4_BLOCK_MAX + len(tail)
+    assert decoded.complete and "appended" not in decoded.note  # the old check read it as the trailer and stopped
+    # The real trailer after a full block still reads as the appended size, and not as a truncation.
+    trailer = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + bytes(64), 0)
+    assert trailer.complete and trailer.note == "ends with the appended uncompressed size"
+    at_end = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little"), 0)
+    assert at_end.complete and at_end.note == "ends with the appended uncompressed size"
+    garbage = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + b"\x10a\x00\x00" * (2 << 20),
+                         0)
+    assert garbage.complete and garbage.note == "ends with the appended uncompressed size"
+    capped = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + block, 0,
+                        max_out=decompress.LZ4_BLOCK_MAX)  # no room left: it stays the trailer, as before
+    assert capped.complete and capped.note == "ends with the appended uncompressed size"
+    half = full_lz4_block(size=decompress.LZ4_BLOCK_MAX // 2)
+    two = lz4_legacy(frame(half, half) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + block, 0,
+                     max_out=decompress.LZ4_BLOCK_MAX)  # the block cap is reached: the trailer, not a LimitError
+    assert len(two.data) == decompress.LZ4_BLOCK_MAX and two.note == "ends with the appended uncompressed size"
+
+
 def test_lz4_legacy_multiple_blocks_and_trailer():
     data = bytes(range(256)) * 100
     stream = compress("lz4", data)

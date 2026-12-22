@@ -191,7 +191,21 @@ def test_magic_hits_are_capped(monkeypatch):
     monkeypatch.setattr(unwrap, "MAX_HITS", 3)
     blob = b"".join(b"\x1f\x8b\x08\x00" + bytes(6) + b"garbage!" for _ in range(10))
     found, errors = payloads(blob)
-    assert len(found) == 1 and not errors
+    assert len(found) == 1
+    assert errors == ["input@0x0: more than 3 plausible gzip streams were found; only the first 3 are tried (the "
+                      "next is at 0x36)"]  # the cap is reported, not silent
+
+
+def test_the_plausible_stream_cap_is_reported_when_it_hides_the_kernel(monkeypatch):
+    monkeypatch.setattr(unwrap, "MAX_HITS", 3)
+    image = kernel_image(Spec(header="arm64"))
+    decoys = b"".join(b"\x1f\x8b\x08\x00" + bytes(6) + b"garbage!" for _ in range(5))
+    found, errors = payloads(decoys + compress("gzip", image.data))
+    assert len(found) == 1  # the real stream is the 6th plausible hit: not tried
+    assert any("more than 3 plausible gzip streams" in e and "only the first 3 are tried" in e for e in errors)
+    few = b"".join(b"\x1f\x8b\x08\x00" + bytes(6) + b"garbage!" for _ in range(2))  # 3 in all: none dropped
+    found, errors = payloads(few + compress("gzip", image.data))
+    assert found[-1].data == image.data and not any("plausible" in e for e in errors)
 
 
 def test_cancellation_propagates():
@@ -240,8 +254,12 @@ def test_ordinary_data_with_many_magic_bytes_does_not_hide_the_kernel(decoy):
 def test_raw_magic_hits_are_capped(monkeypatch):
     monkeypatch.setattr(unwrap, "MAX_RAW_HITS", 10)
     image = kernel_image(Spec(header="arm64"))
-    found, _errors = payloads(b"\x5d\x00\x00\x00" * 20 + compress("lzma", image.data))
+    found, errors = payloads(b"\x5d\x00\x00\x00" * 20 + compress("lzma", image.data))
     assert len(found) == 1  # the stream after the first 10 raw hits is not looked at
+    assert "input@0x0: more than 10 lzma magic hits were found; only the first 10 are looked at (the next is at " \
+        "0x28)" in errors
+    found, errors = payloads(b"\x5d\x00\x00\x00" * 2 + compress("lzma", image.data))
+    assert found[-1].data == image.data and not any("magic hits" in e for e in errors)
 
 
 def test_total_decoded_output_is_capped(monkeypatch):
