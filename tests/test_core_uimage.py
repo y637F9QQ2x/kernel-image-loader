@@ -6,9 +6,9 @@ import gzip
 
 import pytest
 
-from kernel_image_loader.core import unwrap
+from kernel_image_loader.core import decompress, unwrap
 from kernel_image_loader.core.model import ArchHint
-from kernel_image_loader.core.pipeline import analyze
+from kernel_image_loader.core.pipeline import AnalyzeOptions, analyze
 from kernel_image_loader.core.report import markdown_report, plaintext_report
 from kernel_image_loader.core.unwrap import candidates, identify
 
@@ -109,3 +109,77 @@ def test_found_kernel_lists_caps_after_its_own_warnings(monkeypatch):
     monkeypatch.setattr(unwrap, "MAX_HITS", 1)
     analysis = analyze(uimage(compress("gzip", image.data) + gzip.compress(b"x" * 100, mtime=0), image_type=4))
     assert analysis.found and "more than 1 plausible gzip streams" in analysis.warnings[-1]
+
+
+def _decode_errors(blob, **kwargs):
+    errors, limits = [], []
+    list(candidates(blob, DECODERS, errors=errors, limits=limits, **kwargs))
+    return errors, limits
+
+
+def test_full_decode_caps_are_reported_as_warnings(monkeypatch):
+    stream = gzip.compress(bytes(200000), mtime=0)
+    errors, limits = _decode_errors(stream, max_out=100000)  # the per-stream cap
+    assert len(limits) == 1 and "decompresses to more than 100000 bytes" in limits[0] and limits[0] in errors
+    analysis = analyze(stream, AnalyzeOptions(max_output=100000))
+    assert not analysis.found and analysis.warnings == (limits[0],)
+    assert "## Warnings" in markdown_report(analysis, "t", "f") and limits[0] in markdown_report(analysis, "t", "f")
+    monkeypatch.setattr(unwrap, "MAX_TOTAL_OUTPUT", 150000)  # the room left under the total cap
+    errors, limits = _decode_errors(stream)
+    assert len(limits) == 1 and "decompresses to more than 150000 bytes" in limits[0] and limits[0] in errors
+    assert analyze(stream).warnings == (limits[0],)
+
+
+@pytest.mark.parametrize("codec", ["xz", "lzma"])
+def test_memory_limit_is_reported_as_a_warning(monkeypatch, codec):
+    monkeypatch.setattr(decompress, "LZMA_MEMLIMIT", 1 << 20)  # below what the default 8 MiB dictionary needs
+    errors, limits = _decode_errors(compress(codec, bytes(100000)))
+    assert len(limits) == 1 and "MiB of memory to decode" in limits[0] and limits[0] in errors
+
+
+def test_a_corrupt_stream_is_still_only_an_error():
+    stream = bytearray(gzip.compress(bytes(200000), mtime=0))
+    stream[-8:-4] = bytes(4)  # a wrong CRC: the full decode fails, the trial does not see it
+    errors, limits = _decode_errors(bytes(stream))
+    assert limits == [] and any("gzip stream at 0x0" in e for e in errors)
+
+
+@pytest.mark.parametrize("codec, comp", [("gzip", 1), ("lzma", 3), ("xz", 3), ("bzip2", 2)])
+def test_compressed_uimage_has_no_size_trailer_note(codec, comp):
+    image = kernel_image(MIPS)
+    analysis = analyze(uimage(compress(codec, image.data), comp=comp), decoders=DECODERS)
+    assert analysis.found and "appended size" not in analysis.payload.layers[-1].note
+
+
+def test_uncompressed_uimage_with_an_understated_size_still_finds_the_kernel():
+    image = kernel_image(MIPS)
+    plain = analyze(image.data)
+    analysis = analyze(uimage(image.data, comp=0, size=len(image.data) // 4))
+    assert analysis.found and analysis.plan.platform == "linux-mips"
+    assert analysis.payload.data == image.data and analysis.payload.layers[-1].offset == 64
+    assert "searched from the header to the end of the input" in analysis.payload.layers[-1].note
+    assert (analysis.plan.image_base, analysis.plan.base_source) == (plain.plan.image_base, plain.plan.base_source)
+    exact = list(candidates(uimage(image.data, comp=0), DECODERS))
+    assert len([p for p in exact if p.layers[-1].kind == "uimage"]) == 1  # no second cut-out when the size is right
+
+
+def test_uimage_whose_compression_field_does_not_match_the_data_is_cut_out():
+    image = kernel_image(MIPS)
+    plain = analyze(image.data)
+    for comp in (1, 4):  # gzip and lzo named, the data stored as it is
+        blob = uimage(image.data, comp=comp)
+        info = identify(blob)
+        assert info.uncompressed and info.codec is None and "no known compression magic" in info.notes[-1]
+        analysis = analyze(blob)
+        assert analysis.found and analysis.payload.data == image.data
+        assert analysis.plan.image_base == plain.plan.image_base
+    assert not identify(uimage(compress("gzip", image.data), comp=1)).uncompressed
+
+
+def test_report_names_the_uncompressed_uimage_data():
+    image = kernel_image(MIPS)
+    analysis = analyze(uimage(image.data, comp=0))
+    text = plaintext_report(analysis, "t", "f") + markdown_report(analysis, "t", "f")
+    assert f"uImage data at 0x40 ({len(image.data)} bytes; U-Boot uImage" in text and "uimage stream" not in text
+    compressed = analyze(uimage(compress("gzip", image.data)), decoders=DECODERS)
+    assert "gzip stream at 0x40" in plaintext_report(compressed, "t", "f")

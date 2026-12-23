@@ -127,7 +127,10 @@ def _uimage(data: bytes) -> Optional[ImageInfo]:
         notes.append("the uImage data is not a single kernel: it is searched by its magic bytes")
         return ImageInfo("uimage", arch, notes=tuple(notes))
     codec = sniff(data, UIMAGE_HEADER) if UIMAGE_HEADER < reader.size else None
-    return ImageInfo("uimage", arch, UIMAGE_HEADER, length, codec, tuple(notes), uncompressed=comp == 0)
+    if comp and codec is None:
+        notes.append(f"the header names {comp_name} data, but the data has no known compression magic: it is "
+                     "searched as uncompressed data")
+    return ImageInfo("uimage", arch, UIMAGE_HEADER, length, codec, tuple(notes), uncompressed=codec is None)
 
 
 def identify(data: bytes) -> ImageInfo:
@@ -282,9 +285,17 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         # The header is not part of the kernel: search the declared data alone, so offset 0 is the kernel's start.
         offset, length = info.payload_offset or 0, info.payload_size or 0
         if offset + length <= len(node.data):
+            hint = merge_hints(info.arch, node.inherited)
             layer = Layer(info.kind, offset, length, "; ".join(info.notes))
-            yield "child", _Node(node.data[offset:offset + length], node.layers + (layer,), node.depth + 1,
-                                 merge_hints(info.arch, node.inherited))
+            yield "child", _Node(node.data[offset:offset + length], node.layers + (layer,), node.depth + 1, hint)
+            if offset + length < len(node.data):
+                # A header that understates the size must not hide the kernel: the rest of the input is searched
+                # too (only when the declared data did not have it, as candidates are lazy).
+                rest = len(node.data) - offset
+                note = (f"the declared {length} bytes did not hold the kernel: searched from the header to the end "
+                        f"of the input ({rest} bytes)")
+                layer = Layer(info.kind, offset, rest, "; ".join(info.notes + (note,)))
+                yield "child", _Node(node.data[offset:], node.layers + (layer,), node.depth + 1, hint)
             return
         errors.append(f"{info.kind}: the declared uncompressed data ({offset:#x}, {length} bytes) runs past the end "
                       f"of the {len(node.data)}-byte input")
@@ -347,6 +358,9 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         try:
             decoded = decode_stream(codec, node.data, offset, max_out=min(max_out, room), external=decoders,
                                     should_cancel=should_cancel, progress=progress)
+        except LimitError as exc:  # a cap (output, room left, memory, block count) leaves the stream undecoded
+            _limit(errors, limits, f"{where}: {exc.message}")
+            continue
         except ParseError as exc:
             errors.append(f"{where}: {exc.message}")
             continue
@@ -356,7 +370,7 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
             notes.append(decoded.note)
         elif decoded.note:
             notes.append(decoded.note)
-        if declared is not None:
+        if declared is not None and info.kind != "uimage":  # a uImage's ih_size has no appended size in it
             # A bzImage's payload_length and a gzip zboot payload include the 4-byte size the build appends; an
             # EFI zboot header declares the other codecs' payload without it (Makefile.zboot's size length).
             appended = info.kind == "efi-zboot" and codec != "gzip"

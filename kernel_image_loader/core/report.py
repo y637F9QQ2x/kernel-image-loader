@@ -105,7 +105,8 @@ def _layers(analysis: Analysis) -> List[str]:
             rows.append(f"input: {layer.note or 'raw'} ({analysis.source_size} bytes)")
         else:
             note = f"; {layer.note}" if layer.note else ""
-            rows.append(f"{layer.kind} stream at {layer.offset:#x} ({layer.size} bytes{note})")
+            what = "uImage data" if layer.kind == "uimage" else f"{layer.kind} stream"
+            rows.append(f"{what} at {layer.offset:#x} ({layer.size} bytes{note})")
     kind = "ELF" if payload.elf is not None else "raw"
     rows.append(f"kernel: {kind}, {len(payload.data)} bytes")
     return rows
