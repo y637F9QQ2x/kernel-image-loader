@@ -25,8 +25,8 @@ the ``limits`` list, so callers can show it as a warning.
 from __future__ import annotations
 
 import zlib
-from dataclasses import dataclass
-from typing import Callable, Iterator, List, Mapping, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Callable, Iterator, List, Mapping, Optional, Set, Tuple
 
 from .decompress import MAGICS, MAX_OUTPUT, Decoder, InputMeter, decode_stream, size_trailer, sniff
 from .elf import ELF_MAGIC, arch_hint, parse_elf
@@ -217,6 +217,9 @@ class _Node:
     layers: Tuple[Layer, ...]
     depth: int
     inherited: ArchHint
+    # Offsets whose result does not depend on where the buffer ends, shared by the two cut-outs of an uncompressed
+    # uImage (same start): the second one does not decode them again.
+    settled: Optional[Set[int]] = field(default=None, compare=False)
 
 
 class _Budget:
@@ -228,9 +231,13 @@ class _Budget:
 
 
 def _limit(errors: List[str], limits: Optional[List[str]], text: str) -> None:
-    """Record a cap that leaves data untried: in ``errors`` (as before) and in ``limits`` (shown as a warning)."""
-    errors.append(text)
-    if limits is not None:
+    """Record a cap that leaves data untried: in ``errors`` (as before) and in ``limits`` (shown as a warning).
+
+    A text already recorded is not repeated (the two cut-outs of an uncompressed uImage share one ``_where``).
+    """
+    if text not in errors:
+        errors.append(text)
+    if limits is not None and text not in limits:
         limits.append(text)
 
 
@@ -287,7 +294,9 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         if offset + length <= len(node.data):
             hint = merge_hints(info.arch, node.inherited)
             layer = Layer(info.kind, offset, length, "; ".join(info.notes))
-            yield "child", _Node(node.data[offset:offset + length], node.layers + (layer,), node.depth + 1, hint)
+            settled: Set[int] = set()
+            yield "child", _Node(node.data[offset:offset + length], node.layers + (layer,), node.depth + 1, hint,
+                                 settled)
             if offset + length < len(node.data):
                 # A header that understates the size must not hide the kernel: the rest of the input is searched
                 # too (only when the declared data did not have it, as candidates are lazy).
@@ -295,7 +304,7 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
                 note = (f"the declared {length} bytes did not hold the kernel: searched from the header to the end "
                         f"of the input ({rest} bytes)")
                 layer = Layer(info.kind, offset, rest, "; ".join(info.notes + (note,)))
-                yield "child", _Node(node.data[offset:], node.layers + (layer,), node.depth + 1, hint)
+                yield "child", _Node(node.data[offset:], node.layers + (layer,), node.depth + 1, hint, settled)
             return
         errors.append(f"{info.kind}: the declared uncompressed data ({offset:#x}, {length} bytes) runs past the end "
                       f"of the {len(node.data)}-byte input")
@@ -319,7 +328,10 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
     # each read the whole buffer (a gzip header whose file name never ends, a chain of empty stored blocks).
     allowance = 2 * len(node.data) + TRIAL_INPUT
     trial_read = 0
+    settled = node.settled
     for offset, codec, how, declared in _streams(node, info, errors, should_cancel, limits):
+        if settled is not None and offset in settled:
+            continue  # decoded already from the declared data, with a result the input's end did not affect
         if budget.decodes >= max_decodes:
             _limit(errors, limits, f"{_where(node)}: more compressed streams than the {max_decodes} that are decoded")
             return
@@ -337,6 +349,8 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
         except UnsupportedError as exc:
             trial_read += meter.used
             errors.append(f"{where}: {exc.message}")
+            if settled is not None:
+                settled.add(offset)
             continue
         except ParseError as exc:
             trial_read += meter.used
@@ -360,11 +374,17 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
                                     should_cancel=should_cancel, progress=progress)
         except LimitError as exc:  # a cap (output, room left, memory, block count) leaves the stream undecoded
             _limit(errors, limits, f"{where}: {exc.message}")
+            if settled is not None:
+                settled.add(offset)
             continue
-        except ParseError as exc:
-            errors.append(f"{where}: {exc.message}")
+        except ParseError as exc:  # may be the cut-out's end: the wider cut-out tries it again, without a repeat
+            text = f"{where}: {exc.message}"
+            if settled is None or text not in errors:
+                errors.append(text)
             continue
         budget.output += len(decoded.data)
+        if settled is not None and decoded.complete:
+            settled.add(offset)
         notes = list(info.notes) if how == "declared" and info.kind == "uimage" else []
         if not decoded.complete:
             notes.append(decoded.note)

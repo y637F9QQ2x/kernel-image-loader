@@ -183,3 +183,37 @@ def test_report_names_the_uncompressed_uimage_data():
     assert f"uImage data at 0x40 ({len(image.data)} bytes; U-Boot uImage" in text and "uimage stream" not in text
     compressed = analyze(uimage(compress("gzip", image.data)), decoders=DECODERS)
     assert "gzip stream at 0x40" in plaintext_report(compressed, "t", "f")
+
+
+def _decodes(blob, options=AnalyzeOptions()):
+    lines = []
+    analysis = analyze(blob, options, decoders=DECODERS, progress=lines.append)
+    return analysis, [line for line in lines if line.startswith("Decompressing the ")]
+
+
+def test_understated_uimage_rest_does_not_decode_or_warn_twice():
+    body = bytes(range(32)) + gzip.compress(bytes(200000), mtime=0)
+    blob = uimage(body, comp=0, size=len(body)) + bytes(100)
+    analysis, decodes = _decodes(blob, AnalyzeOptions(max_output=100000))
+    assert not analysis.found
+    capped = [w for w in analysis.warnings if "gzip stream at 0x20" in w]
+    assert len(capped) == 1 and "more than 100000 bytes" in capped[0]
+    assert len(analysis.warnings) == len(set(analysis.warnings))
+    assert len([e for e in analysis.errors if "gzip stream at 0x20" in e]) == 1
+    assert decodes == ["Decompressing the gzip stream at 0x20"]  # decoded once, from the declared data
+
+
+def test_understated_uimage_rest_skips_a_stream_decoded_in_full():
+    body = bytes(range(32)) + gzip.compress(bytes(1000), mtime=0)
+    analysis, decodes = _decodes(uimage(body, comp=0, size=len(body)) + bytes(100))
+    assert not analysis.found and decodes == ["Decompressing the gzip stream at 0x20"]
+
+
+def test_understated_uimage_rest_retries_a_stream_cut_by_the_declared_size():
+    image = kernel_image(MIPS)
+    body = bytes(range(32)) + compress("gzip", image.data)
+    analysis, decodes = _decodes(uimage(body, comp=0, size=32 + (len(body) - 32) // 2))
+    assert analysis.found and analysis.payload.data == image.data
+    assert analysis.payload.layers[-1].kind == "gzip" and analysis.payload.layers[-1].offset == 0x20
+    assert "searched from the header to the end of the input" in analysis.payload.layers[-2].note
+    assert decodes.count("Decompressing the gzip stream at 0x20") <= 2
