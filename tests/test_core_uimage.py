@@ -12,7 +12,7 @@ from kernel_image_loader.core.pipeline import AnalyzeOptions, analyze
 from kernel_image_loader.core.report import markdown_report, plaintext_report
 from kernel_image_loader.core.unwrap import candidates, identify
 
-from kernelfixtures import DECODERS, Spec, arm_zimage, compress, kernel_image, uimage
+from kernelfixtures import DECODERS, Spec, arm_zimage, compress, kernel_image, lz4_legacy, uimage
 
 MIPS = Spec(ptr=4, big=True, layout="absolute", num_syms_width=4)
 
@@ -217,3 +217,50 @@ def test_understated_uimage_rest_retries_a_stream_cut_by_the_declared_size():
     assert analysis.payload.layers[-1].kind == "gzip" and analysis.payload.layers[-1].offset == 0x20
     assert "searched from the header to the end of the input" in analysis.payload.layers[-2].note
     assert decodes.count("Decompressing the gzip stream at 0x20") <= 2
+
+
+def _lz4_uimage(cut):
+    """An uncompressed uImage holding 32 bytes, then an LZ4 frame of 8 MiB of zeros and the MIPS kernel."""
+    stream = lz4_legacy(bytes(8 << 20) + kernel_image(MIPS).data)
+    first = 4 + 4 + int.from_bytes(stream[4:8], "little")  # the magic and the first (full 8 MiB) block
+    body = bytes(range(32)) + stream
+    return uimage(body, comp=0, size=cut(first, len(body)))
+
+
+@pytest.mark.parametrize("cut, decoded", [
+    (lambda first, total: 32 + first, 2),  # the declared size ends at a block boundary: the frame stops there
+    (lambda first, total: 32 + first + 2, 2),  # within 4 bytes of it
+    (lambda first, total: 32 + first + 50, 2),  # inside block 2: incomplete, retried
+    (lambda first, total: total, 1)])  # exact: found in the declared data, no second cut-out searched
+def test_understated_uimage_rest_retries_an_lz4_frame_cut_at_a_block_boundary(cut, decoded):
+    analysis, decodes = _decodes(_lz4_uimage(cut))
+    assert analysis.found and analysis.plan.platform == "linux-mips", analysis.errors
+    assert analysis.payload.layers[-1].kind == "lz4" and analysis.payload.layers[-1].offset == 0x20
+    assert decodes.count("Decompressing the lz4 stream at 0x20") == decoded
+
+
+def test_understated_uimage_rest_settles_only_streams_with_an_end_marker():
+    # Both kinds end exactly at the declared size, with 100 more bytes after it.  A gzip stream (and an LZ4 frame
+    # ended by its appended size) cannot change with a longer buffer: decoded once.  An LZ4 frame that ends with
+    # the input may go on: decoded again from the wider cut-out.
+    for stream, once in ((gzip.compress(bytes(1000), mtime=0), True), (lz4_legacy(bytes(1000)), True),
+                         (lz4_legacy(bytes(1000), trailer=False), False)):
+        body = bytes(range(32)) + stream
+        analysis, decodes = _decodes(uimage(body, comp=0, size=len(body)) + bytes(100))
+        codec = "gzip" if stream[:2] == b"\x1f\x8b" else "lz4"
+        assert not analysis.found
+        assert decodes.count(f"Decompressing the {codec} stream at 0x20") == (1 if once else 2), codec
+
+
+def test_understated_uimage_rest_records_each_error_once():
+    zboot = bytearray(0x80)  # an EFI zboot header whose declared gzip payload is corrupt
+    zboot[0:2] = b"MZ"
+    zboot[4:8] = b"zimg"
+    zboot[8:16] = (0x80).to_bytes(4, "little") + (64).to_bytes(4, "little")
+    body = bytes(zboot) + b"\x1f\x8b\x08\x00" + bytes(4) + b"\x00\x03" + b"\xff" * 54
+    analysis = analyze(uimage(body, comp=0, size=len(body)) + bytes(100), decoders=DECODERS)
+    assert not analysis.found and len(analysis.candidates) >= 2  # both cut-outs were searched
+    corrupt = [e for e in analysis.errors if "gzip stream at 0x80: corrupt gzip stream" in e]
+    missing = [e for e in analysis.errors if e.endswith("uimage@0x40: no kallsyms table")]
+    assert len(corrupt) == 1 and len(missing) == 1
+    assert len(analysis.errors) == len(set(analysis.errors))

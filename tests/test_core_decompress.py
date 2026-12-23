@@ -202,6 +202,23 @@ def test_lz4_legacy_stops_after_a_full_block_are_incomplete():
     assert ended.complete and not ended.note  # the end of the input after a full block
 
 
+def test_lz4_legacy_open_end_marks_a_stop_at_the_end_of_the_input():
+    full = full_lz4_block()
+    one = lz4_block_compress(b"first block " * 10)
+    # The input ended (fewer than 4 bytes left, or a block running past it): a longer buffer may decode further.
+    for data in (frame(full), frame(full) + b"\x01\x02\x03", frame(one), frame(one) + (1000).to_bytes(4, "little"),
+                 frame(full) + (1000).to_bytes(4, "little") + bytes(10)):
+        assert lz4_legacy(data, 0).open_end, data[-8:]
+    # A terminator, the appended size, another magic, an oversized or corrupt block: the frame itself ended.
+    for data in (frame(one) + bytes(4), frame(one) + (120).to_bytes(4, "little"), frame(one) + frame(one),
+                 frame(one) + (decompress.LZ4_BOUND + 1).to_bytes(4, "little") + bytes(16),
+                 frame(one, b"\x10a\x00\x00"), frame(full, full_lz4_block(b"m")) + bytes(4)):
+        assert not lz4_legacy(data, 0).open_end, data[-8:]
+    assert lz4_legacy(frame(full), 0) == lz4_legacy(frame(full) + bytes(4), 0)  # not part of equality
+    for codec in ("gzip", "xz", "lzma", "bzip2"):  # self-terminating formats never set it
+        assert not decode_stream(codec, compress(codec, b"payload " * 100), 0).open_end
+
+
 def literal_lz4_block(size: int) -> bytes:
     """An LZ4 block of exactly ``size`` bytes holding one run of literals (it decodes to a bit less)."""
     count = next(c for c in range(size - 2, 15, -1) if 2 + (c - 15) // 255 + c == size)

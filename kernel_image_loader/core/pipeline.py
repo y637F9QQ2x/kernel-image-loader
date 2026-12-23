@@ -65,6 +65,12 @@ def _hints(arch: ArchHint, view: Optional[ViewFacts]) -> Tuple[Optional[int], Op
     return pointer, big
 
 
+def _error(errors: List[str], text: str) -> None:
+    """Record a candidate's problem once: the two cut-outs of an understated uImage share one description."""
+    if text not in errors:
+        errors.append(text)
+
+
 def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: Optional[Mapping[str, Decoder]] = None,
             progress: Progress = None, should_cancel: ShouldCancel = None) -> Analysis:
     """Find the kernel in ``data`` and plan how to load it.
@@ -96,13 +102,13 @@ def analyze(data: bytes, options: AnalyzeOptions = AnalyzeOptions(), decoders: O
                                      machine_hint=payload.arch.machine, should_cancel=should_cancel,
                                      progress=progress)
         except ParseError as exc:
-            errors.append(f"{description}: {exc}")
+            _error(errors, f"{description}: {exc}")
             continue
         try:
             plan = plan_load(payload, kallsyms, platform_override=options.platform_override, view=view,
                              should_cancel=should_cancel)
         except ParseError as exc:
-            errors.append(f"{description}: {exc}")
+            _error(errors, f"{description}: {exc}")
             continue
         inferred: Tuple[str, ...] = ()
         if pointer_hint is None and kallsyms.layout.address_mode in RELATIVE_MODES:

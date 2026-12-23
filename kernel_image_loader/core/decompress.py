@@ -22,7 +22,7 @@ match the blocks.  lzop payloads are recognized and refused.
 from __future__ import annotations
 
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field as _field
 from typing import Callable, List, Mapping, Optional, Tuple
 
 try:
@@ -96,12 +96,18 @@ ShouldCancel = Optional[Callable[[], bool]]
 
 @dataclass(frozen=True, slots=True)
 class Decoded:
-    """The output of one stream and how many input bytes it spanned; ``complete`` is False when it was cut short."""
+    """The output of one stream and how many input bytes it spanned; ``complete`` is False when it was cut short.
+
+    ``open_end`` is True when the stream has no end marker and decoding stopped
+    at the end of the input (an LZ4 legacy frame): the same stream in a longer
+    buffer may decode further, even when ``complete`` is True.
+    """
 
     data: bytes
     consumed: int
     complete: bool = True
     note: str = ""
+    open_end: bool = _field(default=False, compare=False)
 
 
 class InputMeter:
@@ -607,7 +613,9 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
     8 MiB block the frame should go on: a value equal to the output so far is
     first decoded as a block and read as the appended size only when it does
     not decode, and a later block that is too large, runs past the input or
-    does not decode marks the result incomplete (``complete`` False).
+    does not decode marks the result incomplete (``complete`` False).  The
+    frame has no end marker: a stop at the end of the input, or at a block
+    that runs past it, sets ``open_end``.
     """
     reader = ByteReader(data)
     if reader.u32(offset) != LZ4_LEGACY_MAGIC:
@@ -618,6 +626,7 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
     cap = max_out // LZ4_BLOCK_MAX + 1
     note = ""
     complete = True
+    open_end = False
     while reader.contains(position, 4):
         poll(should_cancel)
         size = reader.u32(position)
@@ -630,6 +639,7 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
             break
         if size > LZ4_BOUND or not reader.contains(position + 4, size):
             complete, note = _lz4_stop(trailer, full, position, len(out))
+            open_end = size <= LZ4_BOUND  # the block runs past the input: a longer buffer may hold it
             break
         if blocks >= cap:
             if trailer:
@@ -660,9 +670,11 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
         blocks += 1
         position += 4 + size
         _report(progress, "LZ4", len(out))
+    else:
+        open_end = True  # fewer than 4 bytes left: the input ended, not the frame
     if not blocks:
         raise ParseError("LZ4 legacy frame holds no block", offset)
-    return Decoded(bytes(out), position - offset, complete, note)
+    return Decoded(bytes(out), position - offset, complete, note, open_end)
 
 
 # --------------------------------------------------------------------------- zstd

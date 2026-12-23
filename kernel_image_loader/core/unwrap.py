@@ -28,7 +28,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, List, Mapping, Optional, Set, Tuple
 
-from .decompress import MAGICS, MAX_OUTPUT, Decoder, InputMeter, decode_stream, size_trailer, sniff
+from .decompress import MAGICS, MAX_OUTPUT, Decoded, Decoder, InputMeter, decode_stream, size_trailer, sniff
 from .elf import ELF_MAGIC, arch_hint, parse_elf
 from .errors import LimitError, ParseError, UnsupportedError
 from .model import ArchHint, ElfInfo, KernelPayload, Layer
@@ -241,6 +241,17 @@ def _limit(errors: List[str], limits: Optional[List[str]], text: str) -> None:
         limits.append(text)
 
 
+def _error(errors: List[str], node: _Node, text: str) -> None:
+    """Record a stream problem; the two cut-outs of an uncompressed uImage share one ``_where``, so not twice."""
+    if node.settled is None or text not in errors:
+        errors.append(text)
+
+
+def _settles(decoded: Decoded) -> bool:
+    """True when a decode's result cannot change with a longer buffer: decoded to its end marker, not cut short."""
+    return decoded.complete and not decoded.open_end
+
+
 def _streams(node: _Node, info: ImageInfo, errors: List[str],
              should_cancel: ShouldCancel, limits: Optional[List[str]] = None) -> List[Tuple[int, str, str, Optional[int]]]:
     """``(offset, codec, how found, declared size)`` of the streams to try, declared payload first."""
@@ -348,7 +359,7 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
             pass  # more than the trial's 64 KiB: a real stream so far
         except UnsupportedError as exc:
             trial_read += meter.used
-            errors.append(f"{where}: {exc.message}")
+            _error(errors, node, f"{where}: {exc.message}")
             if settled is not None:
                 settled.add(offset)
             continue
@@ -357,8 +368,8 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
             if trial_read >= allowance:  # this trial may have been cut short by the allowance, not by its data
                 _limit(errors, limits, _allowance_used(node, allowance))
                 return
-            if how == "declared":
-                errors.append(f"{where}: {exc.message}")
+            if how == "declared":  # may be the cut-out's end: the wider cut-out tries it again
+                _error(errors, node, f"{where}: {exc.message}")
             continue
         trial_read += meter.used
         room = MAX_TOTAL_OUTPUT - budget.output
@@ -377,13 +388,11 @@ def _events(node: _Node, budget: _Budget, decoders: Optional[Mapping[str, Decode
             if settled is not None:
                 settled.add(offset)
             continue
-        except ParseError as exc:  # may be the cut-out's end: the wider cut-out tries it again, without a repeat
-            text = f"{where}: {exc.message}"
-            if settled is None or text not in errors:
-                errors.append(text)
+        except ParseError as exc:  # may be the cut-out's end: the wider cut-out tries it again
+            _error(errors, node, f"{where}: {exc.message}")
             continue
         budget.output += len(decoded.data)
-        if settled is not None and decoded.complete:
+        if settled is not None and _settles(decoded):
             settled.add(offset)
         notes = list(info.notes) if how == "declared" and info.kind == "uimage" else []
         if not decoded.complete:
