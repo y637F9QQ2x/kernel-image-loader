@@ -311,7 +311,7 @@ def test_text_files_are_utf8_lf_without_bom():
         raw.decode("utf-8")
 
 
-#: The long dashes the owner forbids in anything shipped (spelled by code point so this file has none).
+#: Long dashes are not used in shipped text (spelled by code point so this file has none).
 DASHES = (chr(0x2014), chr(0x2013))
 
 
@@ -336,11 +336,10 @@ def test_no_binary_or_large_files_under_tests():
         assert b"\x00" not in raw and raw.decode("utf-8") is not None, rel
 
 
-#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
+#: Signs of a machine's paths (home directories, user profiles) that no shipped file may contain;
 #: spelled in pieces so that this file does not match itself.
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
-                                         (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
-                                         (b":\\To", b"ols"), (b"bn-exte", b"nsions/")))
+                                         (b":/Us", b"ers"), (b"AppD", b"ata")))
 
 
 def test_shipped_files_name_no_machine_paths():

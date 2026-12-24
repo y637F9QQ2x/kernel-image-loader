@@ -20,7 +20,7 @@ from kernel_image_loader.core.model import ArchHint, KernelPayload, Layer
 from kernelfixtures import (DECODERS, Spec, arm_zimage, bzimage, compress, efi_zboot, elf_file, elf_vmlinuz,
                             kernel_image, lz4_block_compress, uimage, xz_unknown_filter, zstd_frame)
 
-#: Mutations per parser (the suite's rule asks for at least 2000).
+#: Mutations per parser (at least 2000).
 ITERATIONS = 2500
 #: Most CPU time one call may take: a CPU-time algorithmic-regression guard, not a benchmark (process_time is
 #: not perturbed by other processes competing for the CPU, so a loaded machine cannot make it flake).
