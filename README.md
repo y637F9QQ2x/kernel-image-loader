@@ -4,81 +4,102 @@ Finds the kernel inside a raw Linux or Android kernel image that is open in
 Binary Ninja, decodes its kallsyms tables without `/proc/kallsyms`, maps the
 kernel at its link address and names its functions and data.
 
-The commands are in the `Plugins > Kernel Image Loader` menu; the settings are
-under `Settings > Kernel Image Loader` (keys `kernel_image_loader.*`); log
-messages come from the `Kernel Image Loader` logger.
-
 ## Features
 
-- **Unwrapping.** The plugin reads the whole file behind the open view (Binary
-  Ninja's PE view of a bzImage or EFI zboot image, the ELF view of a stripped
-  `vmlinux`, or a Mapped view from Open with Options) and looks for the kernel:
-  in the file itself, in the payload a header declares (the x86 setup header's
-  `payload_offset`, the EFI zboot header, the data of a U-Boot legacy `uImage`
-  whose header CRC matches, cut out when it is stored uncompressed), and in
-  compressed streams found by
-  their magic bytes (ARM zImage, ELF-wrapped `vmlinuz` of MIPS and PowerPC,
-  `Image.gz`, `Image.lz4` and other whole-file streams). gzip, xz, LZMA and bzip2
-  are decoded with the Python standard library, the LZ4 legacy frame of
-  `Image.lz4` in pure Python, and zstd with Binary Ninja's own Zstd transform
-  (the plugin first measures the frame and bounds its output from the block
-  headers). An xz stream with a branch filter that Python's `lzma` does not
-  know (arm64 or RISC-V BCJ on an older liblzma) goes to Binary Ninja's XZ
-  transform once its exact size has been read from the LZMA2 chunk headers
-  and its index and footer have been found to match its blocks.
-- **kallsyms without `/proc/kallsyms`.** The token table is found from its
-  single-character digit (or letter) tokens and accepted only when the exact
-  `kallsyms_token_index` follows it; the markers, the names and
-  `kallsyms_num_syms` are found from there, and every marker must match the
-  names. Supported layouts: absolute `kallsyms_addresses` (before 4.6),
-  base-relative `kallsyms_offsets` with and without absolute per-CPU values,
-  2-byte name lengths (6.1), `kallsyms_seqs_of_names` between the markers and
-  the token table (6.2, 6.3), the names-first table order (6.4 and later, also
-  with absolute per-CPU values as x86_64 has it up to 6.14), `kallsyms_offsets`
-  relative to their own place with no `kallsyms_relative_base` (7.0 and later)
-  or holding the absolute addresses of a 32-bit kernel that is not relocatable
-  (7.0 and later), 32-bit and 64-bit, both byte orders, 4-byte and
-  pointer-size markers and counts, and uncompressed (identity) token tables.
-  When the kernel lists the tables' own symbols, they cross-check the reading.
-- **Loading.** The architecture comes from the ELF payload, the wrapper ELF, the
-  image header (bzImage, ARM zImage, arm64 or RISC-V Image, or the `ih_arch`
-  field of a uImage, which gives no byte order) or the EFI zboot PE header, in
-  that order; the platform is
-  `linux-x86`, `linux-x86_64`, `linux-armv7`, `linux-armv7eb` (a Thumb-2 kernel,
-  recognized from the first instruction of its functions, gets `linux-thumb2`
-  functions), `linux-aarch64`, `linux-mips`, `linux-mipsel`, `linux-mips64`,
-  `linux-ppc32`, `linux-ppc32_le`, `linux-ppc64`, `linux-ppc64_le`,
-  `linux-rv32gc` or `linux-rv64gc`. The load address comes from the ELF program
-  headers (the PT_LOAD that holds `_text`, not a per-CPU segment linked at 0),
-  from a kallsyms table symbol and the offset where that table was found
-  (exact), or from `_text` at the start of the image. A RISC-V `Image` starts
-  at `_start`, a page or more before `_text`: that distance comes from `_start`
-  or `linux_banner` when kallsyms lists them, else from the page where the
-  head's padding ends and the functions' code begins. When the view does not
-  already show the kernel there, the plugin adds memory regions at the link
-  address (one per PT_LOAD, or split at `_etext`, `__start_rodata`,
-  `__init_begin`, `__init_end`, `_sdata`, `_edata` and `__bss_start` for a raw
-  image, with the bss up to `_end`) and sections named `kernel:<name>`. A region
-  that would overlap the view's own mapping is not added, and nothing is named
-  inside it.
-- **Naming.** Functions are created at text symbols (types `T`, `t`, `W`) and
-  data symbols are defined for the rest. `__pfx_` padding labels, `__cfi_`
-  stubs, mapping symbols (`$x`, `$d`, ...) and absolute symbols are skipped, and
-  section-boundary labels (`_etext`, `__bss_start`, `__start_*`, ...) never
-  become functions or the main name of an address that has a real name. When
-  several names share an address, one is used and the others are listed in a
-  `[kernel-image-loader]` comment. `linux_banner` and the kallsyms tables are
-  typed, and the start of the kernel gets a comment with the version and the
-  load address.
-- Message boxes and the report are shown once the background task has
-  finished, so an open dialog does not keep the task running.
-- When the view returns fewer bytes than the file has, the report says how
-  many were read and the analysis covers only those.
-- One command changes the view in one undo step (the stored summary
-  included); cancelling undoes it. Existing names, data you typed differently
-  and existing regions and functions are kept, so running it again adds
-  nothing: it only refreshes the summary in the view's metadata, without
-  marking the database as changed.
+### Unwrapping
+
+The plugin reads the whole file behind the open view: Binary Ninja's PE view
+of a bzImage or EFI zboot image, the ELF view of a stripped `vmlinux`, or a
+Mapped view from Open with Options. It looks for the kernel in the file
+itself, in the payload a header declares, and in compressed streams found by
+their magic bytes.
+
+A declared payload is the one the x86 setup header's `payload_offset` or the
+EFI zboot header points to, or the data of a U-Boot legacy `uImage` whose
+header CRC matches; the uImage data is cut out when it is stored uncompressed.
+Streams found by their magic bytes include ARM zImage, the ELF-wrapped
+`vmlinuz` of MIPS and PowerPC, `Image.gz`, `Image.lz4` and other whole-file
+streams. They are decoded like this:
+
+| Stream | Decoder |
+|---|---|
+| gzip, xz, LZMA, bzip2 | The Python standard library. |
+| LZ4 legacy frame (`Image.lz4`) | Pure Python. |
+| zstd | Binary Ninja's own Zstd transform. The plugin first measures the frame and bounds its output from the block headers. |
+| xz with a branch filter that Python's `lzma` does not know (arm64 or RISC-V BCJ on an older liblzma) | Binary Ninja's XZ transform, once the exact size has been read from the LZMA2 chunk headers and the stream's index and footer have been found to match its blocks. |
+
+### kallsyms without `/proc/kallsyms`
+
+The token table is found from its single-character digit (or letter) tokens
+and accepted only when the exact `kallsyms_token_index` follows it. The
+markers, the names and `kallsyms_num_syms` are found from there, and every
+marker must match the names. When the kernel lists the tables' own symbols,
+they cross-check the reading.
+
+| Layout | Kernel versions |
+|---|---|
+| Absolute `kallsyms_addresses` | before 4.6 |
+| 2-byte name lengths | 6.1 |
+| `kallsyms_seqs_of_names` between the markers and the token table | 6.2, 6.3 |
+| Names-first table order | 6.4 and later |
+| Names-first table order with absolute per-CPU values, as x86_64 has it | 6.4 up to 6.14 |
+| `kallsyms_offsets` relative to their own place, with no `kallsyms_relative_base` | 7.0 and later |
+| `kallsyms_offsets` holding the absolute addresses of a 32-bit kernel that is not relocatable | 7.0 and later |
+
+Base-relative `kallsyms_offsets` are read with and without absolute per-CPU
+values. The tables may be 32-bit or 64-bit, in either byte order, with 4-byte
+or pointer-size markers and counts, and with uncompressed (identity) token
+tables.
+
+### Loading
+
+The architecture comes from the ELF payload, the wrapper ELF, the image header
+(bzImage, ARM zImage, arm64 or RISC-V Image, or the `ih_arch` field of a
+uImage, which gives no byte order) or the EFI zboot PE header, in that order.
+The platform is `linux-x86`, `linux-x86_64`, `linux-armv7`, `linux-armv7eb`,
+`linux-aarch64`, `linux-mips`, `linux-mipsel`, `linux-mips64`, `linux-ppc32`,
+`linux-ppc32_le`, `linux-ppc64`, `linux-ppc64_le`, `linux-rv32gc` or
+`linux-rv64gc`. A Thumb-2 kernel is recognized from the first instruction of
+its functions and gets `linux-thumb2` functions.
+
+The load address comes from the ELF program headers (the PT_LOAD that holds
+`_text`, not a per-CPU segment linked at 0), from a kallsyms table symbol and
+the offset where that table was found (exact), or from `_text` at the start of
+the image. A RISC-V `Image` starts at `_start`, a page or more before `_text`.
+That distance comes from `_start` or `linux_banner` when kallsyms lists them,
+and otherwise from the page where the head's padding ends and the functions'
+code begins.
+
+When the view does not already show the kernel there, the plugin adds memory
+regions at the link address and sections named `kernel:<name>`. An ELF kernel
+gets one region per PT_LOAD. For a raw image the regions are split at
+`_etext`, `__start_rodata`, `__init_begin`, `__init_end`, `_sdata`, `_edata`
+and `__bss_start`, with the bss up to `_end`. A region that would overlap the
+view's own mapping is not added, and nothing is named inside it.
+
+### Naming
+
+Functions are created at text symbols (types `T`, `t`, `W`), and data symbols
+are defined for the rest. `__pfx_` padding labels, `__cfi_` stubs, mapping
+symbols (`$x`, `$d`, ...) and absolute symbols are skipped. Section-boundary
+labels (`_etext`, `__bss_start`, `__start_*`, ...) never become functions, nor
+the main name of an address that has a real name. When several names share an
+address, one is used and the others are listed in a `[kernel-image-loader]`
+comment. `linux_banner` and the kallsyms tables are typed, and the start of the
+kernel gets a comment with the version and the load address.
+
+### Undo, re-runs and the report
+
+One command changes the view in one undo step, the stored summary included,
+and cancelling undoes it. Existing names, data you typed differently, and
+existing regions and functions are kept, so running the command again adds
+nothing. It only refreshes the summary in the view's metadata, without marking
+the database as changed.
+
+Message boxes and the report are shown once the background task has finished,
+so an open dialog does not keep the task running. When the view returns fewer
+bytes than the file has, the report says how many were read and the analysis
+covers only those.
 
 ## Installation
 
@@ -95,22 +116,22 @@ packages.
 | Plugins > Kernel Image Loader > Load Kernel Image | Finds the kernel and its kallsyms tables in the file behind the view, maps it at its link address if needed, creates functions and names, and shows a report. |
 | Plugins > Kernel Image Loader > Show Report (No Changes) | The same analysis, reported without changing the view. |
 
+Log messages come from the `Kernel Image Loader` logger.
+
 How to open the image:
 
-- **bzImage or EFI zboot image:** open it normally. Binary Ninja shows the EFI
-  stub as a PE file; the plugin adds the kernel next to it at its link address
-  and creates its functions with the kernel's platform.
-- **Stripped `vmlinux`:** open it normally; the ELF view already maps the
-  kernel, so only functions, names, types and comments are added.
-- **`Image`, `Image.gz`, `Image.lz4`, ARM `zImage`, a headerless image:** use
-  `File > Open with Options`, choose the Mapped view and the kernel's platform
-  (any image base works: the kernel is added at its own link address). For a
-  headerless image (an ARM `Image` without a header, a MIPS `vmlinux.bin`) the
-  platform you choose there, or the `Platform override` setting, says what the
-  kernel is. A U-Boot `uImage` names the architecture in its header, so a MIPS
-  or PowerPC `vmlinux.bin` inside one needs neither.
-- The Raw view cannot hold the kernel's mapping; the command says how to open
-  the file instead.
+| Image | How to open it |
+|---|---|
+| bzImage or EFI zboot image | Open it normally. Binary Ninja shows the EFI stub as a PE file; the plugin adds the kernel next to it at its link address and creates its functions with the kernel's platform. |
+| Stripped `vmlinux` | Open it normally. The ELF view already maps the kernel, so only functions, names, types and comments are added. |
+| `Image`, `Image.gz`, `Image.lz4`, ARM `zImage`, a headerless image | Use `File > Open with Options` and choose the Mapped view and the kernel's platform. Any image base works, because the kernel is added at its own link address. |
+| Any file in the Raw view | The Raw view cannot hold the kernel's mapping; the command says how to open the file instead. |
+
+For a headerless image (an ARM `Image` without a header, a MIPS
+`vmlinux.bin`), the platform you choose in Open with Options, or the
+`Platform override` setting, says what the kernel is. A U-Boot `uImage` names
+the architecture in its header, so a MIPS or PowerPC `vmlinux.bin` inside one
+needs neither.
 
 ### Scripting
 
@@ -135,16 +156,9 @@ for symbol in analysis.plan.symbols[:10]:
     print(hex(symbol.address), symbol.kind, symbol.name)
 ```
 
-### Measured
-
-| Kernel | Result |
-|---|---|
-| WSL2 kernel 6.18.33.1 (x86_64 bzImage with a gzip ELF payload, 17,334,784 bytes) | 206,765 kallsyms entries decoded; all 206,765 equal the running kernel's `/proc/kallsyms` lines for the kernel image (name, type, and address minus the KASLR offset); load address 0xffffffff81000000; analysis about 2 seconds. |
-
-Every other format and layout above is covered by synthetic images that the
-tests build.
-
 ## Settings
+
+The settings are under `Settings > Kernel Image Loader`.
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -158,46 +172,52 @@ tests build.
   then says what was unwrapped and that nothing was found. Kernel modules,
   initramfs images and memory dumps are not handled.
 - LZO (`lzop`) payloads are reported, not decoded. zstd needs Binary Ninja's
-  Zstd transform (present in current builds). The zstd path, and the xz path
-  for branch filters Python's `lzma` lacks, have been tested against a
-  stand-in of the Binary Ninja API only, not yet against Binary Ninja's own
-  transforms.
+  Zstd transform. The zstd path, and the xz path for branch filters that
+  Python's `lzma` lacks, have been tested only against a stand-in of the
+  Binary Ninja API, not yet against Binary Ninja's own transforms.
 - Kernels 7.0 and later (`kallsyms_offsets` relative to their own place) and
   Thumb-2 kernels (recognized from the code, because `nm` clears the Thumb bit
-  of function symbols) are handled as their formats are documented, and tested
-  on synthetic images only; no real 7.x or Thumb-2 image has been checked yet.
-  From 7.0 the tables do not show the pointer size: it comes from the ELF file,
-  the image header or the platform of the view (when it is one for the same
-  architecture). When none of them says, a RISC-V, arm64, x86_64 or ppc64
-  kernel is taken to be 64-bit, any other by the alignment of its tables, and
-  the report says that it was inferred.
+  of function symbols) are handled as their formats are documented. They are
+  tested on synthetic images only; no real 7.x or Thumb-2 image has been
+  checked yet. From 7.0 the tables do not show the pointer size, so it comes
+  from the ELF file, the image header or the platform of the view (when that
+  platform is for the same architecture). When none of them says, a RISC-V,
+  arm64, x86_64 or ppc64 kernel is taken to be 64-bit and any other is judged
+  by the alignment of its tables, and the report says that the size was
+  inferred.
 - Binary Ninja 6.0 has no Linux platform for big-endian aarch64,
-  little-endian mips64, LoongArch or s390: those kernels are reported with
-  their symbols, and set `Platform override` to a suitable platform to apply
-  them.
-- A headerless image without kallsyms table symbols is assumed to start at
-  `_text` (a RISC-V `Image` at `_start`); when nothing says where the kernel is
-  linked, the usual address for the architecture is used and the report says
-  it is assumed. Other containers (an Android `boot.img` or a U-Boot FIT
-  image, for example) are only searched for the compressed streams inside
-  them; Container Formats Pack can unpack them first. A multi-file uImage is
-  searched the same way; its header still gives the architecture.
+  little-endian mips64, LoongArch or s390. Those kernels are reported with
+  their symbols; to apply the symbols, set `Platform override` to a suitable
+  platform.
+- When kallsyms lists none of its table symbols, a headerless image is taken
+  to begin with `_text`, or with `_start` for RISC-V. When nothing says where
+  the kernel is linked, the usual address for the architecture is used and the
+  report says it is assumed.
+- Other containers (an Android `boot.img` or a U-Boot FIT image, for example)
+  are only searched for the compressed streams inside them; Container Formats
+  Pack can unpack them first. A multi-file uImage is searched the same way,
+  and its header still gives the architecture.
 - kallsyms does not record where functions end, so a few labels inside
   assembly routines become separate functions.
-- Files larger than 512 MiB are not read (a `vmlinux` with debug information
-  already has its symbols). Each decompressed stream is limited to 256 MiB and
-  all of them together to 512 MiB, an LZMA or xz dictionary may not exceed
-  256 MiB, and for each codec only the first 256 streams with a plausible
-  header (among the first 65,536 magic-byte hits) are tried. At most 4 streams
-  are decoded in full in all, in file order (a declared payload first), so a
-  kernel stream that follows four other decodable streams (a ramdisk-first
-  firmware blob, for example) is not reached. Before a stream is decoded in
-  full, a trial decode may read 4 MiB of it, and the trials of one buffer
-  together twice its size plus 4 MiB. When one of these limits leaves streams
-  untried, the report lists it under Warnings and the log has it at warning
-  level. The kallsyms search has a fixed
-  work budget per buffer, so input built to slow it down ends with a note in
-  the report.
+
+Input size and work are capped:
+
+| What | Cap |
+|---|---|
+| Input file | Files larger than 512 MiB are not read (a `vmlinux` with debug information already has its symbols). |
+| One decompressed stream | 256 MiB |
+| All decompressed streams together | 512 MiB |
+| LZMA or xz dictionary | 256 MiB |
+| Streams tried per codec | The first 256 with a plausible header, among the first 65,536 magic-byte hits. |
+| Streams decoded in full | 4 in all, in file order (a declared payload first). |
+| Trial decode before a full decode | Up to 4 MiB of the stream; the trials of one buffer read at most twice its size plus 4 MiB together. |
+
+Because at most 4 streams are decoded in full, a kernel stream that follows
+four other decodable streams (a ramdisk-first firmware blob, for example) is
+not reached. When one of these limits leaves streams untried, the report lists
+it under Warnings and the log has it at warning level. The kallsyms search has
+a fixed work budget per buffer, so input built to slow it down ends with a note
+in the report.
 
 ## Prior art
 
@@ -284,6 +304,17 @@ environment variable turns them on:
 | `KERNEL_IMAGE_LOADER_REFERENCE` | A directory of `<sample name>.kallsyms` files (`/proc/kallsyms` of the same kernel) compared with the decoded symbols of the samples. |
 | `KERNEL_IMAGE_LOADER_PERF` | `1`: checks a wall-clock bound on the WSL2 kernel analysis. |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in with its sources (the usual install locations are tried without it). |
+
+### Measured
+
+| Kernel | Result |
+|---|---|
+| WSL2 kernel 6.18.33.1 (x86_64 bzImage with a gzip ELF payload, 17,334,784 bytes) | 206,765 kallsyms entries decoded; all 206,765 equal the running kernel's `/proc/kallsyms` lines for the kernel image (name, type, and address minus the KASLR offset); load address 0xffffffff81000000. |
+
+With `KERNEL_IMAGE_LOADER_PERF=1` the test of this kernel also requires the
+analysis to finish within 15 seconds of wall-clock time. Every other format
+and layout in this README is covered by the synthetic images that the
+tests build.
 
 ## License
 
