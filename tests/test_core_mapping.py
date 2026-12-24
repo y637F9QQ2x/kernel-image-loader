@@ -454,7 +454,7 @@ def test_elf_segments_without_bytes_or_memory_are_not_regions():
     assert all(r.end > r.start for r in plan.regions)  # the third fill-only segment finds the fill used up
 
 
-# --------------------------------------------------------------------------- RISC-V Image head, banner size
+# RISC-V Image head, banner size
 
 RISCV_TEXT = 0xFFFFFFFF80001000
 

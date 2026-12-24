@@ -235,7 +235,7 @@ def test_lz4_legacy_a_block_the_size_of_the_output_so_far_is_decoded_first():
     tail = lz4_block(block, decompress.LZ4_BLOCK_MAX)
     decoded = lz4_legacy(frame(full, block), 0)
     assert decoded.data[decompress.LZ4_BLOCK_MAX:] == tail and len(decoded.data) == decompress.LZ4_BLOCK_MAX + len(tail)
-    assert decoded.complete and "appended" not in decoded.note  # the old check read it as the trailer and stopped
+    assert decoded.complete and "appended" not in decoded.note  # a block, not the appended size
     # The real trailer after a full block still reads as the appended size, and not as a truncation.
     trailer = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + bytes(64), 0)
     assert trailer.complete and trailer.note == "ends with the appended uncompressed size"
@@ -245,7 +245,7 @@ def test_lz4_legacy_a_block_the_size_of_the_output_so_far_is_decoded_first():
                          0)
     assert garbage.complete and garbage.note == "ends with the appended uncompressed size"
     capped = lz4_legacy(frame(full) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + block, 0,
-                        max_out=decompress.LZ4_BLOCK_MAX)  # no room left: it stays the trailer, as before
+                        max_out=decompress.LZ4_BLOCK_MAX)  # no room left under max_out: the appended size
     assert capped.complete and capped.note == "ends with the appended uncompressed size"
     half = full_lz4_block(size=decompress.LZ4_BLOCK_MAX // 2)
     two = lz4_legacy(frame(half, half) + decompress.LZ4_BLOCK_MAX.to_bytes(4, "little") + block, 0,
@@ -386,7 +386,7 @@ def test_lz4_magic_constant_matches_the_bytes():
     assert size_append(b"x", 0x1_0000_0001)[-4:] == b"\x01\x00\x00\x00"
 
 
-# --------------------------------------------------------------------------- hardening
+# hardening
 
 
 def xz_block_filter(stream: bytes) -> int:
@@ -598,7 +598,7 @@ def test_lz4_floods_end_at_once():
         lz4_block(b"\xf0" + b"\xff" * (8 << 20) + b"\x00", 1 << 20)  # a length past the cap stops early
 
 
-# --------------------------------------------------------------------------- input meter, gzip headers, xz index
+# input meter, gzip headers, xz index
 
 
 def test_input_meter_grants_counts_and_gives_back():

@@ -292,7 +292,7 @@ class ReportTask(_Task):
         self.completed = True
 
 
-# --------------------------------------------------------------------------- commands
+# commands
 
 
 def _safe(action: Callable) -> Callable:

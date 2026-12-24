@@ -161,7 +161,7 @@ def test_overlapping_and_absurd_elf_segments():
     assert not analysis.found
 
 
-# --------------------------------------------------------------------------- scaled floods (an algorithmic bound)
+# scaled floods (an algorithmic bound)
 
 #: CPU-time bound for the scaled floods below: they take about a second; the bound only catches an algorithmic
 #: regression. A CPU-time algorithmic-regression guard, not a benchmark (process_time ignores CPU contention).
@@ -257,7 +257,7 @@ def test_planning_a_million_symbols_can_be_cancelled():
         assert time.process_time() - started < SCALED_BOUND
 
 
-# --------------------------------------------------------------------------- work bounded by counting, not by a clock
+# work bounded by counting, not by a clock
 
 
 def _xz_varint(value: int) -> bytes:

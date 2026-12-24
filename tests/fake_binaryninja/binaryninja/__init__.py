@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 FAKE = True
 
-# --------------------------------------------------------------------------- enums (names and values of the public API)
+# enums (names and values of the public API)
 
 
 class Endianness(enum.IntEnum):
@@ -110,7 +110,7 @@ class MetadataStoreFlag(enum.IntFlag):
     MetadataStoreMarksAnalysisChanged = 2
 
 
-# --------------------------------------------------------------------------- shared recorder state
+# shared recorder state
 
 LOG: List[tuple] = []  # (level, text, logger)
 MESSAGES: List[tuple] = []  # (title, text, buttons, icon)
@@ -163,7 +163,7 @@ def reset() -> None:
     Settings.reset()
 
 
-# --------------------------------------------------------------------------- logging
+# logging
 
 
 def _logger(level: str) -> Callable[..., None]:
@@ -180,7 +180,7 @@ log_error = _logger("error")
 log_alert = _logger("alert")
 
 
-# --------------------------------------------------------------------------- plugin commands
+# plugin commands
 
 
 class PluginCommand:
@@ -226,7 +226,7 @@ class PluginCommand:
         return matches[0]
 
 
-# --------------------------------------------------------------------------- settings
+# settings
 
 
 class Settings:
@@ -306,7 +306,7 @@ class Settings:
         return self._set(key, str(value), resource, "string")
 
 
-# --------------------------------------------------------------------------- background tasks
+# background tasks
 
 
 class BackgroundTask:
@@ -353,7 +353,7 @@ class BackgroundTaskThread(BackgroundTask):
         return None
 
 
-# --------------------------------------------------------------------------- interaction
+# interaction
 
 
 def core_ui_enabled() -> bool:
@@ -378,7 +378,7 @@ def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None
     REPORTS.append((None, title, contents, plaintext))
 
 
-# --------------------------------------------------------------------------- transforms and platforms
+# transforms and platforms
 
 
 class _TransformMetaClass(type):
@@ -442,7 +442,7 @@ class Platform(metaclass=_PlatformMetaClass):
         return f"<platform: {self.name}>"
 
 
-# --------------------------------------------------------------------------- types and symbols
+# types and symbols
 
 
 class Type:
@@ -519,7 +519,7 @@ def auto_symbol(sym_type: SymbolType, addr: int, name: str) -> CoreSymbol:
     return CoreSymbol(sym_type, addr, name, auto=True)
 
 
-# --------------------------------------------------------------------------- segments, sections, memory map
+# segments, sections, memory map
 
 
 class Segment:

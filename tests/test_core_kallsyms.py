@@ -363,7 +363,7 @@ def test_only_the_largest_decoded_table_is_kept(monkeypatch):
 
     monkeypatch.setattr(ks, "_from_table", tracked)
     result = find_kallsyms(data)
-    assert len(alive) == 4 and max(alive) <= 1  # the old code kept every decoded table
+    assert len(alive) == 4 and max(alive) <= 1  # at most one decoded table is held at a time
     assert result.layout.token_table == starts[1] and result.layout.count == len(large.symbols)
     assert result.warnings[-1] == (f"other kallsyms tables were found ({len(small.symbols)} at {starts[0]:#x}, "
                                    f"{len(large.symbols)} at {starts[2]:#x}, {len(small.symbols)} at "

@@ -122,7 +122,7 @@ class KernelImage:
         return next(a for n, _t, a in self.symbols if n == name)
 
 
-# --------------------------------------------------------------------------- symbols
+# symbols
 
 
 def scrambled(length: int, seed: int = 1) -> str:
@@ -211,7 +211,7 @@ def symbol_set(spec: Spec) -> List[Tuple[str, str, object]]:
     return out
 
 
-# --------------------------------------------------------------------------- token compression (test-only)
+# token compression (test-only)
 
 
 @functools.lru_cache(maxsize=16)
@@ -259,7 +259,7 @@ def compress_names(texts: Sequence[bytes], identity: bool) -> Tuple[Tuple[bytes,
     return tokens, tuple(lookup[text] for text in texts)
 
 
-# --------------------------------------------------------------------------- the kallsyms block
+# the kallsyms block
 
 
 def _int(value: int, width: int, big: bool, signed: bool = False) -> bytes:
@@ -350,7 +350,7 @@ def build_block(symbols: Sequence[Tuple[str, str, int]], spec: Spec, *, percpu: 
                  None if spec.layout in NO_BASE_LAYOUTS else rb, tokens)
 
 
-# --------------------------------------------------------------------------- raw images
+# raw images
 
 
 def _header(spec: Spec, size: int) -> bytes:
@@ -440,7 +440,7 @@ def riscv_image(spec: Spec, head: int = 0x1000) -> Tuple[bytes, KernelImage]:
     return bytes(page) + image.data, image
 
 
-# --------------------------------------------------------------------------- ELF
+# ELF
 
 
 ELF_MACHINES = {"x86": 3, "x86_64": 62, "arm": 40, "aarch64": 183, "mips": 8, "ppc": 20, "ppc64": 21, "riscv": 243,
@@ -531,7 +531,7 @@ def elf_kernel(spec: Spec, machine: str = "x86_64", percpu_segment: bool = False
     return elf, moved
 
 
-# --------------------------------------------------------------------------- codecs
+# codecs
 
 
 def lz4_block_compress(data: bytes) -> bytes:
@@ -695,7 +695,7 @@ def size_append(data: bytes, size: int) -> bytes:
     return data + (size & 0xFFFFFFFF).to_bytes(4, "little")
 
 
-# --------------------------------------------------------------------------- containers
+# containers
 
 
 def bzimage(payload: bytes, *, version: int = 0x20F, setup_sects: int = 4, bits64: bool = True,

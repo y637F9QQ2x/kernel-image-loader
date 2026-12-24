@@ -145,7 +145,7 @@ class _Addresses:
     num_syms: int
 
 
-# --------------------------------------------------------------------------- token table
+# token table
 
 
 def token_table_at(data: bytes, anchor: int, first: int, budget: Optional[WorkBudget] = None) -> Optional[TokenTable]:
@@ -248,7 +248,7 @@ def find_token_tables(data: bytes, *, should_cancel: ShouldCancel = None,
     return [tables[start] for start in sorted(tables)]
 
 
-# --------------------------------------------------------------------------- markers
+# markers
 
 
 def _markers_before(reader: ByteReader, end: int, width: int) -> Optional[_Markers]:
@@ -388,7 +388,7 @@ def _seqs_markers(reader: ByteReader, data: bytes, table: int, should_cancel: Sh
                             return
 
 
-# --------------------------------------------------------------------------- names
+# names
 
 
 def _walk(data: bytes, start: int, count: int, limit: int) -> Optional[int]:
@@ -567,7 +567,7 @@ def decode_names(data: bytes, names: int, count: int, tokens: Sequence[bytes],
     return result, invalid
 
 
-# --------------------------------------------------------------------------- addresses
+# addresses
 
 
 def _plausible_high(value: int) -> bool:
@@ -737,7 +737,7 @@ def _address_candidates(reader: ByteReader, data: bytes, table: TokenTable, name
     return candidates
 
 
-# --------------------------------------------------------------------------- driver
+# driver
 
 
 def _from_table(data: bytes, table: TokenTable, pointer_hint: Optional[int], should_cancel: ShouldCancel,

@@ -207,7 +207,7 @@ def size_trailer(data: bytes, end: int) -> Optional[int]:
     return reader.u32(end) if reader.contains(end, 4) else None
 
 
-# --------------------------------------------------------------------------- standard-library codecs
+# standard-library codecs
 
 
 def _room(max_out: int, produced: int) -> int:
@@ -304,7 +304,7 @@ def _external(name: str, external: Optional[Mapping[str, Decoder]], stream: byte
     return bytes(result)
 
 
-# --------------------------------------------------------------------------- xz
+# xz
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,7 +515,7 @@ def _xz(data: bytes, offset: int, max_out: int, external: Optional[Mapping[str, 
     return Decoded(result, stream.size, True, "decoded by the external xz decoder")
 
 
-# --------------------------------------------------------------------------- LZ4
+# LZ4
 
 
 def _lz4_length(src: bytes, position: int, end: int, limit: int) -> Tuple[int, int]:
@@ -677,7 +677,7 @@ def lz4_legacy(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *, should_ca
     return Decoded(bytes(out), position - offset, complete, note, open_end)
 
 
-# --------------------------------------------------------------------------- zstd
+# zstd
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,7 +762,7 @@ def zstd_frame_size(data: bytes, offset: int, max_out: int = MAX_OUTPUT, *,
     return ZstdFrame(position - offset, content_size, bound, blocks)
 
 
-# --------------------------------------------------------------------------- dispatch
+# dispatch
 
 
 def decode_stream(kind: str, data: bytes, offset: int, *, max_out: int = MAX_OUTPUT,

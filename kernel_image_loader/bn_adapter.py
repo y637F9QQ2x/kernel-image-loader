@@ -36,7 +36,7 @@ Progress = Optional[Callable[[str], None]]
 Cancelled = Optional[Callable[[], bool]]
 
 
-# --------------------------------------------------------------------------- logging / UI
+# logging / UI
 
 
 def log(level: str, message: str) -> None:
@@ -92,7 +92,7 @@ def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
         bn.show_markdown_report(title, markdown, plaintext)
 
 
-# --------------------------------------------------------------------------- reading the file
+# reading the file
 
 
 class SourceTooLarge(ValueError):
@@ -194,7 +194,7 @@ def _decoder(transform, name: str) -> Callable[[bytes, int], bytes]:
     return decode
 
 
-# --------------------------------------------------------------------------- checks
+# checks
 
 
 def _platform(name: str):
@@ -281,7 +281,7 @@ def already_mapped(bv, analysis: Analysis) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------- applying
+# applying
 
 
 @dataclass(frozen=True)
@@ -728,7 +728,7 @@ def apply_analysis(bv, analysis: Analysis, options: ApplyOptions = ApplyOptions(
     return summary
 
 
-# --------------------------------------------------------------------------- stored summary
+# stored summary
 
 
 def stored_state(bv) -> Optional[Dict[str, Any]]:

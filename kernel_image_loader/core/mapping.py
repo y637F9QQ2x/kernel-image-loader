@@ -150,7 +150,7 @@ def _first(named: Dict[str, int], names: Sequence[str]) -> Optional[int]:
     return next((named[name] for name in names if name in named), None)
 
 
-# --------------------------------------------------------------------------- base and regions
+# base and regions
 
 
 def _holding(elf: ElfInfo, address: int) -> Optional[int]:
@@ -416,7 +416,7 @@ class _Coverage:
         return index >= 0 and address < self.ends[index]
 
 
-# --------------------------------------------------------------------------- Thumb-2
+# Thumb-2
 
 
 def thumb_kernel(addresses: Sequence[int], data: bytes,
@@ -452,7 +452,7 @@ def thumb_kernel(addresses: Sequence[int], data: bytes,
     return None, sampled
 
 
-# --------------------------------------------------------------------------- symbols
+# symbols
 
 
 def _plan_symbols(entries: Sequence[KsymEntry], addresses: Sequence[int], coverage: _Coverage, thumb_ok: bool,
@@ -500,7 +500,7 @@ def _plan_symbols(entries: Sequence[KsymEntry], addresses: Sequence[int], covera
     return planned, skipped, aliases
 
 
-# --------------------------------------------------------------------------- banner and tables
+# banner and tables
 
 
 def _banner(data: bytes, offset: Optional[int] = None, *,
@@ -563,7 +563,7 @@ def _tables(kallsyms: Kallsyms, to_va, present: frozenset) -> List[TableLabel]:
     return labels
 
 
-# --------------------------------------------------------------------------- plan
+# plan
 
 
 def plan_load(payload: KernelPayload, kallsyms: Kallsyms, *, platform_override: Optional[str] = None,
